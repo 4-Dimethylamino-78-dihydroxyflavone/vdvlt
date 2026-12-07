@@ -137,7 +137,7 @@ Dropped: the hard-wired two-tool pipeline, the second copy of `reconstruct.bat`'
 **To revisit**
 - **Front-door name.** Working title `apollo`. Whatever is chosen, drop `-win` / `-windows` suffixes: one name, three systems.
 - **ADR-0002, second engine backend.** Two candidates: (a) a wgpu/Vulkan port of the DVLT forward pass, which matches "no assumed dependencies" but is a from-scratch rewrite of about 2,500 lines of CUDA with a likely large speed cost; (b) exporting the model to ONNX and running it through ONNX Runtime, which vfold and vsky already ship, reaching Mac, AMD, Intel and CPU at once. A one-week spike should time both on a 64-view set before choosing.
-- **Where the CUDA source lives.** Lean: `dvlt.cu-windows` stays the upstream-tracking fork (engine source only, batch and Python removed once `vdvlt` replaces them) and `vdvlt.cu` pulls it in as a submodule, so one build produces both.
+- **Where the CUDA source lives.** Lean: `dvlt.cu-windows` stays the upstream-tracking fork (engine source only, batch and Python removed once `vdvlt` replaces them) and `vdvlt` pulls it in as a submodule, so one build produces both.
 - **`vwireframe` (binary `vwire`).** It works: it turns a splat or point cloud into a CAD wireframe for Rhino, and it already uses the same wgpu version as vppisp. It joins the front door as a sixth subcommand once it is under git, has a README, and its sample names are made generic. Its clap and anyhow dependencies come along; that is acceptable for a linked library.
 - **`gsboxhot`.** It works too, but it is a batch script around the third-party `gsbox` converter, not a brick. `vground-drop` already converts without reorienting (PLY to SPZ / SOG) and already writes to a `.partial` file and renames on success. What the script still adds, and `vground-drop` should absorb, is the unattended batch: a list of root folders, skipping outputs that exist, one pass per SPZ version, and keeping the machine awake. `gsbox` is GPL-3.0: it stays a separate executable shipped with its licence (or fetched on first run) and is never linked into our binaries.
 
@@ -162,7 +162,8 @@ Dropped: the hard-wired two-tool pipeline, the second copy of `reconstruct.bat`'
 11a. [x] Drop `dvlt_long.py`; fold down with `vfold` past the one-pass limit.
 11b. [x] Harden: odd and long paths, full disk, full card, wrong inputs, command-line grammar, ASCII output.
 11c. [ ] `--version` on every brick, so the preflight can print what it found.
-12. [ ] `vdvlt fetch` with a pinned manifest.
+12. [x] Weights: `vdvlt --fetch` downloads the checkpoint (SHA-256 pinned), converts it in Rust (byte-identical to `convert.exe`'s output) and offers to on a first run; `--convert` for a checkpoint on disk.
+12a. [ ] The same for the engine binary and cuBLASLt, once there is a release to fetch from.
 
 **Phase 3: the front door**
 13. [ ] `lib.rs` split in vfold, vsky, vppisp, vground; shared `ort` pin.
@@ -172,7 +173,9 @@ Dropped: the hard-wired two-tool pipeline, the second copy of `reconstruct.bat`'
 
 **Phase 4: releases**
 17. [ ] Tag-driven release: small exe plus a `full` archive per system.
-18. [ ] Spike for ADR-0002 (a wgpu timing spike is under way in `spike/`).
+18. [x] Spike for ADR-0002. The wgpu port moved out of this repository on 2026-12-08 and is its own project, `dvlt-vk` (roles: revision 2026-12-08 below).
+19. [x] Backend chosen by the machine (`--backend auto|cuda|vulkan`; NVIDIA card means CUDA, anything else Vulkan); the contract an engine must meet is `docs/BACKEND.md`. Tested with the real CUDA engine and a stand-in Vulkan engine.
+20. [ ] `dvlt-vk` meets `docs/BACKEND.md` (reads photos from a list, same arguments); then measure its frames-per-size limits.
 
 ## Revision 2026-12-07: the long route is dropped
 
@@ -183,3 +186,12 @@ Dropped: the hard-wired two-tool pipeline, the second copy of `reconstruct.bat`'
 **What it costs.** A very long capture is reconstructed from a subset of its frames; the rest contribute nothing. The poses of the frames that were not chosen are not recovered.
 
 **If stitching is wanted later.** It should be its own decision record. The likely shape is dense matching between chunk overlaps (RoMa or similar) to get reliable correspondences before any alignment, which is a different method from the dropped script and not a port of it.
+
+## Revision 2026-12-08: who is who
+
+Two names, two jobs, fixed by the maintainer:
+
+- **`vdvlt` is the v-family's engine brick for the splat pipeline.** Photos in, point cloud and camera poses out. Everything that is pipeline belongs here: counting and staging frames, the route, the step down in size, upright output, every export, the brick contract. It drives a model engine as a backend. Other 3D feed-forward or looped-transformer models are added on the v side when the time comes; none is planned yet.
+- **`dvlt-vk` is the Vulkan port of dvlt.cu**, the working CUDA engine by yassa9. It is an engine, not a brick: same model, same outputs, another GPU API. No pipeline logic goes into it.
+
+**What follows.** The CUDA `dvlt` binary and `dvlt-vk` are two backends for the same model behind one seam in `vdvlt`, and `vdvlt` picks between them by the machine it runs on (the maintainer's plan, 2026-12-08): CUDA where an NVIDIA card answers, Vulkan elsewhere, `--backend` to override. A backend is correct when its output matches the CUDA engine's, judged by rendered views as well as numbers. Of the two candidates listed for ADR-0002, the wgpu port is the one being built; the ONNX Runtime one is not being pursued for now.

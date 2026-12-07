@@ -10,6 +10,7 @@ vdvlt - photos in, point cloud and camera poses out
 USAGE
   vdvlt <folder | list.txt | image...> [output] [conf] [loop_steps] [formats]
   vdvlt --post <output folder> [-f formats]      write exports again from a finished run
+  vdvlt --fetch                                  download the model weights and exit
   Drop a folder, a list or a set of photos on the executable to run with your defaults.
 
 OPTIONS
@@ -23,8 +24,13 @@ OPTIONS
   -d, --default           fill every option not typed from the preset.* keys in vdvlt.cfg
   -y, --yes               do not ask before running, do not wait at the end
       --plan              show what would run and exit
-      --engine <path>     dvlt engine executable     (env VDVLT_ENGINE)
+      --backend <name>    auto, cuda or vulkan (default auto: CUDA on an NVIDIA card,
+                          dvlt-vk on anything else)
+      --engine <path>     engine executable          (env VDVLT_ENGINE)
       --weights <path>    weights.dvlt               (env VDVLT_WEIGHTS)
+      --fetch             download the model checkpoint and make weights.dvlt from it
+                          when it is not here yet (468 MB, needs curl)
+      --convert <file>    make weights.dvlt from a model.safetensors already on disk
       --fold <N>          past the one-pass limit, let vfold pick this many views (default 64)
       --vram <MiB>        plan for this much video memory instead of asking nvidia-smi
       --config <path>     settings file (default: vdvlt.cfg beside the executable)
@@ -58,9 +64,13 @@ pub struct Cli {
     pub yes: bool,
     pub plan: bool,
     pub init: bool,
+    pub fetch: bool,
+    /// A checkpoint on disk to make the weights from.
+    pub convert: Option<String>,
     pub help: bool,
     pub version: bool,
     pub engine: Option<String>,
+    pub backend: Option<String>,
     pub weights: Option<String>,
     pub fold: Option<String>,
     /// Re-export this finished output folder instead of reconstructing.
@@ -122,6 +132,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
             "-k" | "--loop-steps" => c.k = Some(value(&a)?),
             "-o" | "--out" => c.out = Some(value(&a)?),
             "--engine" => c.engine = Some(value(&a)?),
+            "--backend" => c.backend = Some(value(&a)?),
             "--weights" => c.weights = Some(value(&a)?),
             "--fold" => c.fold = Some(value(&a)?),
             "--post" => c.post = Some(value(&a)?),
@@ -136,6 +147,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
             "-y" | "--yes" => c.yes = true,
             "--plan" => c.plan = true,
             "--init" => c.init = true,
+            "--fetch" => c.fetch = true,
+            "--convert" => c.convert = Some(value(&a)?),
             "--" => {
                 for rest in it.by_ref() {
                     positional(&mut c, rest)?;
@@ -315,7 +328,7 @@ mod tests {
     fn random_command_lines_never_panic() {
         let pool = [
             "scene", "out", "a.jpg", "B.PNG", "list.txt", "0.3", "12", "0", "1", "1.5", "017", "1e3", ".", "..", "", " ", "-", "--", "---", "-o", "--out", "--out=x", "--out=", "-c", "-k", "-f", "--formats", "glb",
-            "all", "colmap,glb", "glb,", ",", "-d", "-y", "--yes", "--plan", "--init", "--sky", "--no-sky", "--ppisp", "--fold", "--fold=9", "--post", "--vram", "--config", "--engine", "--weights", "-h", "-V",
+            "all", "colmap,glb", "glb,", ",", "-d", "-y", "--yes", "--plan", "--init", "--sky", "--no-sky", "--ppisp", "--fold", "--fold=9", "--post", "--vram", "--config", "--engine", "--weights", "-h", "-V", "--backend", "--backend=vulkan", "cuda", "--fetch", "--convert",
             "/?", "--nope", "-x", "=", "--=", "--=x", "-=", "\"", "a\"b", "C:\\x\\", "f\u{ea}te", "\u{65e5}\u{672c}.jpg", "\u{1f600}", "-0.5", "-12", "9999999999999999999999", "0.0000000000000000001",
         ];
         let mut seed = 0x2545_F491_4F6C_DD1Du64;

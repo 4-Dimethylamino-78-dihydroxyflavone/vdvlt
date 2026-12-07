@@ -2,6 +2,7 @@
 //! then the preset.* keys when -d is given, then vdvlt.cfg, then built-ins.
 
 use crate::args::Cli;
+use crate::tools::Backend;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,10 @@ preset.loop_steps = 16
 preset.formats = all
 preset.sky = on
 preset.ppisp = on
+
+# Which engine runs the model: auto, cuda or vulkan. auto uses the CUDA engine
+# on an NVIDIA card and dvlt-vk (Vulkan, DirectX 12, Metal) on anything else.
+backend = auto
 
 # Tool locations. Leave commented to let vdvlt look beside itself and on PATH.
 # engine  = C:\\path\\to\\dvlt.exe
@@ -99,6 +104,8 @@ pub struct Settings {
     pub keep_prep: bool,
     pub preset: bool,
     pub engine: Option<String>,
+    /// None: decided by the machine (tools::pick).
+    pub backend: Option<Backend>,
     pub weights: Option<String>,
     pub fold: usize,
     pub vsky: Option<String>,
@@ -142,6 +149,7 @@ pub fn merge(cli: &Cli, file: &File, env: &dyn Fn(&str) -> Option<String>) -> Re
             .map_err(|e| format!("keep_prep: {e}"))?,
         preset: cli.preset,
         engine: tool(&cli.engine, "VDVLT_ENGINE", "engine"),
+        backend: check_backend(&cli.backend.clone().or_else(|| file.get("backend").cloned()).unwrap_or_default())?,
         weights: tool(&cli.weights, "VDVLT_WEIGHTS", "weights"),
         fold: check_fold(&pick(cli.fold.clone(), "fold", Some("64")).unwrap())?,
         vsky: tool(&None, "VSKY", "vsky"),
@@ -156,6 +164,15 @@ fn check_k(k: &str) -> Result<u32, String> {
     match k.parse::<u32>() {
         Ok(n) if ok && (1..=64).contains(&n) => Ok(n),
         _ => Err(format!("loop_steps / -k must be a whole number 1-64, got: \"{k}\"")),
+    }
+}
+
+fn check_backend(v: &str) -> Result<Option<Backend>, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(None),
+        "cuda" => Ok(Some(Backend::Cuda)),
+        "vulkan" | "vk" => Ok(Some(Backend::Vulkan)),
+        _ => Err(format!("backend / --backend must be auto, cuda or vulkan, got: \"{v}\"")),
     }
 }
 
@@ -201,7 +218,7 @@ mod tests {
     fn the_template_parses_to_the_builtin_defaults() {
         let s = merge(&cli("scene"), &parse(TEMPLATE), &none).unwrap();
         assert_eq!((s.conf.as_str(), s.k, s.formats.as_deref(), s.sky, s.ppisp), ("0.5", 16, Some("ply,glb,las"), false, false));
-        assert!(s.engine.is_none());
+        assert!(s.engine.is_none() && s.backend.is_none());
         assert_eq!(s.fold, 64);
     }
 
@@ -221,5 +238,11 @@ mod tests {
         assert_eq!((s.engine.as_deref(), s.vsky.as_deref()), (Some("from_env"), Some("sky_file")));
         let s = merge(&cli("scene --engine typed"), &file, &env).unwrap();
         assert_eq!(s.engine.as_deref(), Some("typed"));
+        // The backend: typed, then the file, then the machine decides.
+        let file = parse("backend = vulkan\n");
+        assert_eq!(merge(&cli("scene"), &file, &none).unwrap().backend, Some(Backend::Vulkan));
+        assert_eq!(merge(&cli("scene --backend cuda"), &file, &none).unwrap().backend, Some(Backend::Cuda));
+        assert_eq!(merge(&cli("scene --backend auto"), &file, &none).unwrap().backend, None);
+        assert!(merge(&cli("scene --backend metal"), &File::new(), &none).is_err());
     }
 }

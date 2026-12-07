@@ -23,8 +23,10 @@ mod pose;
 mod post;
 mod run;
 mod scan;
+mod sha256;
 mod stage;
 mod tools;
+mod weights;
 mod win;
 
 use plan::{Existing, Route};
@@ -89,8 +91,12 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         say!("wrote {}", path.display());
         return Ok(());
     }
+    if let Some(src) = &cli.convert {
+        println!("{}", weights::convert_local(&scan::absolute(src)?, &exe_dir)?.display());
+        return Ok(());
+    }
     let have_input = cli.input.is_some() || !cli.images.is_empty();
-    if !have_input && cli.post.is_none() {
+    if !have_input && cli.post.is_none() && !cli.fetch {
         eprint!("{}", args::USAGE);
         return Err(String::new());
     }
@@ -105,6 +111,20 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     let s = cfg::merge(&cli, &file, &env)?;
     // A misspelt format is found now, not after the reconstruction.
     let want = post::parse_formats(s.formats.as_deref().unwrap_or(post::DEFAULT_FORMATS))?;
+
+    if cli.fetch && !have_input && cli.post.is_none() {
+        // Only the weights were asked for.
+        let (backend, _) = tools::pick(s.backend, s.engine.as_deref(), tools::vram_mib().is_some(), cfg!(target_os = "macos"));
+        let path = match tools::locate(&s, &exe_dir, backend)?.weights {
+            Some(p) => {
+                say!("the weights are already here: {}", p.display());
+                p
+            }
+            None => weights::fetch(&exe_dir)?,
+        };
+        println!("{}", path.display());
+        return Ok(());
+    }
 
     if let Some(dir) = &cli.post {
         // Exports again from a finished run; no engine involved.
@@ -148,16 +168,20 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
             Input::Files(_) => "no images given".into(),
         });
     }
+    let smi = tools::vram_mib();
+    let (backend, backend_why) = tools::pick(s.backend, s.engine.as_deref(), smi.is_some(), cfg!(target_os = "macos"));
     let (vram, vram_note) = match &cli.vram {
         Some(v) => (v.parse::<i64>().map_err(|_| format!("--vram must be a whole number of MiB, got: {v}"))?, " (--vram)".to_string()),
-        None => match tools::vram_mib() {
+        None => match smi {
             // Plan for what is free now, not for the size on the box: another
             // program holding half the card would otherwise end the run with
             // an out-of-memory error ten minutes in. About 1 GiB of use is
             // what an idle desktop holds, and the limits were tuned with it.
             Some((total, free)) if free + 1024 < total => (free + 1024, format!(" usable of {total} (other programs hold {} MiB)", total - free)),
             Some((total, _)) => (total, String::new()),
-            None => (16_384, " (assumed: nvidia-smi did not answer)".to_string()),
+            None if backend == tools::Backend::Cuda => (16_384, " (assumed: nvidia-smi did not answer)".to_string()),
+            // Any card at all: guess low, and say that it is a guess.
+            None => (8_192, " (assumed: this card's memory is not known; pass --vram <MiB>)".to_string()),
         },
     };
     let limits = plan::limits(vram);
@@ -198,7 +222,23 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         }
     }
 
-    let t = tools::locate(&s, &exe_dir)?;
+    let mut t = tools::locate(&s, &exe_dir, backend)?;
+    if t.weights.is_none() {
+        // First run on this machine. Asked for, or offered to a person; never silently.
+        let mut go = cli.fetch;
+        if !go && interactive {
+            say!("the model weights are not on this machine yet ({})", weights::ABOUT);
+            eprint!("[vdvlt] Enter to download them now, q then Enter to skip: ");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            go = !line.trim().eq_ignore_ascii_case("q");
+        }
+        if go {
+            weights::fetch(&exe_dir)?;
+            t = tools::locate(&s, &exe_dir, backend)?;
+        }
+    }
     let fold = matches!(route, Route::Fold { .. });
     let why_stage = stage::why_stage(&all, s.sky || s.ppisp);
     // vfold reads a folder. A plain folder is handed over as it is; a list,
@@ -252,6 +292,7 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         }
         Route::Refuse(_) => {}
     }
+    say!("backend  {} ({backend_why})", backend.name());
     say!("engine   {}", show(&t.engine));
     say!("weights  {}", show(&t.weights));
     for (on, name, path) in [(fold, "vfold   ", &t.vfold), (s.sky, "vsky    ", &t.vsky), (s.ppisp, "vppisp  ", &t.vppisp)] {
@@ -292,12 +333,13 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     let t0 = Instant::now();
     std::fs::create_dir_all(&out).map_err(|e| format!("cannot create the output folder {}: {}", out.display(), fsx::explain(&e)))?;
     let header = format!(
-        "input   {shown} ({count} images)\noutput  {}\nconf {}  loop_steps {}  formats {formats}  sky {}  ppisp {}  vram {vram} MiB",
+        "input   {shown} ({count} images)\noutput  {}\nconf {}  loop_steps {}  formats {formats}  sky {}  ppisp {}  vram {vram} MiB  backend {}",
         out.display(),
         s.conf,
         s.k,
         s.sky,
-        s.ppisp
+        s.ppisp,
+        backend.name()
     );
     let mut r = run::Runner::new(&out, &header)?;
     r.path_prefix = t.cublas_dir.clone();

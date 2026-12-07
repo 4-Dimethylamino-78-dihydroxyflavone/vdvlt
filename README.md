@@ -33,9 +33,30 @@ For the engine, weights, vsky, vppisp and vfold, in this order: a path you gave 
 
 | Thing | Flag | Environment |
 |---|---|---|
-| engine (`dvlt`) | `--engine` | `VDVLT_ENGINE` |
+| engine (`dvlt`, or `dvlt-vk`) | `--engine` | `VDVLT_ENGINE` |
 | `model/weights.dvlt` | `--weights` | `VDVLT_WEIGHTS` |
 | vsky, vppisp, vfold | | `VSKY`, `VPPISP`, `VFOLD` |
+
+## The model weights
+
+The engine needs `weights.dvlt`, made from NVIDIA's published checkpoint. `vdvlt` gets and makes it itself:
+
+```
+vdvlt --fetch                      download the checkpoint, check it, make weights.dvlt
+vdvlt --convert model.safetensors  make weights.dvlt from a checkpoint already on disk
+```
+
+- On a first run without weights, `vdvlt` offers the download before it starts (Enter to accept). With `--yes` it never downloads unless `--fetch` is also given.
+- The download is 468 MB from `huggingface.co/nvidia/dvlt` and needs `curl` (part of Windows 10 and later, macOS and most Linux systems). It resumes if cut off. The file's SHA-256 is checked against the value this version was written for; anything else is refused and removed.
+- The weights and NVIDIA's `LICENSE.txt` go into `model/` beside `vdvlt`, or into `~/.cache/vdvlt/` when that folder cannot be written. The checkpoint is deleted after conversion; `weights.dvlt` is 253 MB.
+- Weights are looked for in this order: `--weights`, `model/` beside the engine, `model/` beside `vdvlt`, the user cache.
+- `VDVLT_FETCH_URL` replaces the download address (a mirror, or a `file://` folder).
+
+The weights are NVIDIA's, under a licence for non-commercial research and evaluation only.
+
+## Two engines, chosen by the machine
+
+The same model can run through two engines. On a machine where an NVIDIA card answers, `vdvlt` uses the CUDA `dvlt` binary. On anything else, and always on macOS, it uses `dvlt-vk` (Vulkan, DirectX 12, Metal). `--backend cuda` or `--backend vulkan` (or `backend =` in `vdvlt.cfg`) overrides the choice, and the plan printed before each run names the engine and the reason. What an engine has to do to be driven is written down in [docs/BACKEND.md](docs/BACKEND.md).
 
 ## Conventions
 
@@ -57,6 +78,7 @@ For the engine, weights, vsky, vppisp and vfold, in this order: a path you gave 
 ## Limits worth knowing
 
 - On Windows the NVIDIA driver, when the card fills up, usually spills into ordinary RAM and becomes very slow rather than failing. The step down a size only happens when the engine actually reports a full card; planning from free memory is the real protection. If a run is crawling, something else took the card after the plan was made.
+- The frames-per-size limits were measured on the CUDA engine. For `dvlt-vk` they are a guess, and on a card `nvidia-smi` does not know, memory is assumed to be 8 GiB unless `--vram` says otherwise.
 - Past the one-pass limit only the chosen views are reconstructed. There is no stitching of several passes: the engine's Python script for that was not ported because it did not align its pieces reliably.
 - `npz` is written stored, not deflated. The ground-plane fallback of the upright step uses its own fixed random seed, so on a scene that needs the fallback the rotation can differ slightly from the old Python script's.
 - `--post` cannot rebuild `colmap` or `transforms` for a `--ppisp` run unless the corrected frames were kept (`--keep-prep`).
@@ -64,9 +86,8 @@ For the engine, weights, vsky, vppisp and vfold, in this order: a path you gave 
 
 ## Status
 
-Early. `vdvlt` drives the CUDA engine (NVIDIA card, Ampere or newer). Planned: a first-run fetch of the engine and weights, and a second engine backend for machines without CUDA. It builds on Windows, Linux and macOS; on macOS it can plan but not reconstruct.
+Early. `vdvlt` drives the CUDA engine (NVIDIA card, Ampere or newer) and that path is the tested one. The Vulkan path is wired and tested against a stand-in engine only: `dvlt-vk` itself does not yet take photos and the arguments in [docs/BACKEND.md](docs/BACKEND.md), so on a machine without an NVIDIA card `vdvlt` plans and then fails at the reconstruction step. Planned: fetching the engine itself the way the weights are fetched. It builds on Windows, Linux and macOS.
 
-The model weights are NVIDIA's, under a non-commercial research licence.
 
 ## Build
 
