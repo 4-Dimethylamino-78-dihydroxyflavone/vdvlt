@@ -35,7 +35,7 @@ So one file, with its weights beside it, can be carried from computer to compute
 
 `vdvlt` does not depend on [dvlt.cu-windows](https://github.com/4-Dimethylamino-78-dihydroxyflavone/dvlt.cu-windows) any more. That repository is still the CUDA C++ engine in its own right, and can still be plugged in by name (`--engine`, below). The model code here began as a port of [dvlt.cu](https://github.com/yassa9/dvlt.cu), and NOTICE says what came from where.
 
-How far "on its own" has been shown: both engines have run on one Windows machine with an RTX 4060 Ti. Linux is type-checked and not run; macOS and AMD, Intel and Apple cards have not been run at all. [Status](#status) has the list.
+How far "on its own" has been shown: both engines have run on one Windows machine with an RTX 4060 Ti. On Linux and macOS it builds and passes its unit tests, on machines with no graphics card, so neither engine has run there. AMD, Intel and Apple cards have not been run at all. [Status](#status) has the list.
 
 ## Get it
 
@@ -164,9 +164,9 @@ The weights are NVIDIA's, under a licence for non-commercial research and evalua
 Early. What has been run, and what has not:
 
 - **Run:** Windows 10 with an NVIDIA RTX 4060 Ti: through Vulkan, with and without tensor cores, up to 120 photos; through CUDA inside, up to 80 photos with tensor cores and on six without, every kernel checked against the CPU both ways; the automatic choice between the two; a run from a folder that holds the executable and nothing else; a build without the compiled kernels, which says so and uses the backup.
-- **Type-checked (`cargo check`), not built or run:** Linux, including the CUDA engine's loading of `libcuda.so.1`.
+- **Built and unit-tested, with no card to run on:** Linux (Ubuntu 26.04) and macOS (macOS 26 on Apple silicon), on this repository's check machines, 2026-12-18. The release build gives no warnings there, the 62 unit tests pass and `vdvlt --help` prints. That covers compiling and linking both engines on each system. Neither engine has opened a card on either, so nothing is known yet about the model's results there.
 - **Not run:** CUDA inside on any other card. An RTX 50 card gets the kernels compiled by its driver from the PTX carried beside the machine code, a path this machine cannot take. A machine with no NVIDIA driver at all (the answer there is one sentence and the backup, by the code; it was not watched happening). A CUDA run that fills the card and steps down a size. The move from a CUDA engine that fails mid-run to the backup, since the rework that put CUDA inside.
-- **Not yet compiled or run by the author:** macOS (Metal), DirectX 12 (used only where Vulkan has no card to offer), and any AMD, Intel or Apple card. The code path is the same one, in plain shader arithmetic; `vdvlt --check` is the first thing to run there, and a report of what it prints is welcome.
+- **Never run on a card:** Metal (macOS), DirectX 12 (used only where Vulkan has no card to offer), and any AMD, Intel or Apple card. The code path is the same one, in plain shader arithmetic; `vdvlt --check` is the first thing to run there, and a report of what it prints is welcome.
 
 ## Build
 
