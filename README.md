@@ -13,6 +13,14 @@ vdvlt --post C:\Photos\scene_out_dvlt -f colmap,las   ->  more exports from a fi
 
 Or drop a folder, a `.txt` list, or a handful of photos on the executable. It prints the plan and waits for Enter.
 
+## Get it
+
+On Windows with an NVIDIA card, RTX 30 series or newer, nothing has to be built:
+
+1. Download the [engine](https://github.com/4-Dimethylamino-78-dihydroxyflavone/dvlt.cu-windows/releases/latest) (329 MB) and unzip it.
+2. Download [vdvlt](https://github.com/4-Dimethylamino-78-dihydroxyflavone/vdvlt/releases/latest) and put `vdvlt.exe` in the engine's folder, beside `dvlt.exe`.
+3. Run `vdvlt --fetch` there once, to get the model weights (468 MB).
+
 ## What it does
 
 1. Counts the frames and asks the card how much memory is free.
