@@ -1,0 +1,3 @@
+source 5143a051ababa69c28d95831c5479f855b5a54e5c6adfb9cb101822d6ffa8dff
+compiler Cuda compilation tools, release 12.1, V12.1.66
+flags -O3 -std=c++17 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_80,code=compute_80 -allow-unsupported-compiler -Xcompiler /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH

@@ -2,9 +2,7 @@ vdvlt
 Copyright (c) 2026 the vdvlt authors
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-vdvlt is a driver. It contains no model code and no model weights; it starts
-an engine as a separate program and writes the exports from what the engine
-leaves behind.
+vdvlt contains the model's code (src/engine, kernels) and no model weights.
 
 ------------------------------------------------------------------------------
 Built on
@@ -12,11 +10,23 @@ Built on
 dvlt.cu - https://github.com/yassa9/dvlt.cu
 Copyright (c) 2026 yassa9 (https://github.com/yassa9)
 A bare-metal CUDA/C++ port of NVIDIA's DVLT, licensed under the Apache
-License, Version 2.0. It is the engine vdvlt drives.
+License, Version 2.0. vdvlt can also run its binary as the engine when that
+is named with --engine; no part of that binary is in vdvlt.
 
-Parts of vdvlt are ports to Rust of code from dvlt.cu and from its Windows
-fork (dvlt.cu-windows), both under the Apache License, Version 2.0:
+Parts of vdvlt are ports of code from dvlt.cu and from its Windows fork
+(dvlt.cu-windows), both under the Apache License, Version 2.0:
 
+  src/engine/      the model: dvlt.cu's kernels and the order they run in
+                   (dvlt.cu and kernels/*.cuh), rewritten
+                   as compute shaders and Rust. Taken from the dvlt-vk port
+                   (commit 3c52fd9), by the vdvlt authors
+  kernels/         the same kernels as CUDA source (engine.cu), written by
+    engine.cu      the vdvlt authors as twins of those shaders, with dvlt.cu's
+                   kernels as the numerical reference. The tensor-core
+                   kernels (matrix product, attention, 3x3 convolution) are
+                   this repository's own and use neither cuBLASLt nor CUTLASS
+  src/engine/      the photo reader (include/dvlt_preprocess.h): the working
+    photo.rs       size, the resampling weights, the crop and the padding
   src/weights.rs   the checkpoint converter (tools/convert.cpp): the tensor
                    order, the bf16 rounding and the list of tensors kept in
                    full precision
@@ -24,6 +34,30 @@ fork (dvlt.cu-windows), both under the Apache License, Version 2.0:
   src/post.rs,     the post-processing script (dvlt_postprocess.py): upright
   src/export.rs    detection and the export formats
   src/plan.rs      the frames-per-size limits (reconstruct.bat)
+
+------------------------------------------------------------------------------
+Compiled CUDA kernels
+------------------------------------------------------------------------------
+kernels/engine.fatbin is kernels/engine.cu compiled with NVIDIA's nvcc (the
+CUDA Toolkit; kernels/engine.fatbin.txt records the version and the flags),
+and is built into the executable. It holds the compiled kernels, together
+with what that compiler puts into any program it builds: the toolkit's device
+maths routines the kernels call (exp2f, rsqrtf and the like). No NVIDIA
+library is shipped with vdvlt or built into it. At run time the kernels are
+handed to the CUDA library that is part of the NVIDIA graphics driver already
+installed on the machine (nvcuda.dll, libcuda.so.1), which vdvlt opens by name
+and does not redistribute. src/engine/driver.rs declares the few entry points
+of that library it calls; it was written for this repository from NVIDIA's
+public documentation of the CUDA driver API.
+
+------------------------------------------------------------------------------
+Libraries built into the executable
+------------------------------------------------------------------------------
+wgpu and naga (gfx-rs developers), jpeg-decoder, png, memmap2, bytemuck and
+pollster, and the libraries they bring in (82 in all on Windows). Each is
+under the MIT licence, the Apache License 2.0, Zlib, ISC, or for one table of
+character data Unicode-3.0; `cargo tree` lists them all and each one's own
+files carry its terms.
 
 ------------------------------------------------------------------------------
 Original work

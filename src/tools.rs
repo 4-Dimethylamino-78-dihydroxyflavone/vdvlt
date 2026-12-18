@@ -1,75 +1,100 @@
-//! Finding the engine and everything it needs. Order for each tool: a path
-//! given explicitly (flag, environment, vdvlt.cfg), then beside vdvlt, then a
-//! sibling source checkout, then PATH. An explicit path that does not exist is
-//! an error, never silently replaced by something else.
+//! Finding what a run needs, and choosing the engine. Two engines are inside
+//! vdvlt: one through the CUDA driver, for NVIDIA cards, and one through
+//! Vulkan, DirectX 12 or Metal, for any card. A third way is a separate
+//! engine program, used only when it is named with --engine.
+//!
+//! Order for every file looked for: a path given explicitly (flag,
+//! environment, vdvlt.cfg), then beside vdvlt, then a sibling source
+//! checkout, then PATH. An explicit path that does not exist is an error,
+//! never silently replaced by something else. A separate engine is never
+//! looked for: it is the path given, or it is not used.
 
 use crate::cfg::Settings;
 use crate::plan::Route;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+/// The library a separate dvlt.cu engine needs beside it on Windows. The
+/// CUDA engine inside vdvlt needs no library at all.
 pub const CUBLAS_DLL: &str = "cublasLt64_12.dll";
 
-/// Which engine runs the model. Both take the same arguments and write the
-/// same files; they differ in the cards they run on and in speed.
+/// Which engine runs the model. All are started with the same arguments and
+/// write the same files (docs/BACKEND.md); they differ in the cards they run
+/// on and in speed.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Backend {
-    /// The CUDA `dvlt` binary: NVIDIA cards only, and the fast one.
+    /// Inside vdvlt, through Vulkan, DirectX 12 or Metal: any card.
     #[default]
+    Builtin,
+    /// Inside vdvlt, through the CUDA driver: NVIDIA cards from the RTX 30
+    /// series on, and the faster of the two there.
     Cuda,
-    /// `dvlt-vk`: any card with Vulkan, DirectX 12 or Metal.
-    Vulkan,
+    /// A separate engine program, named with --engine. Never chosen by
+    /// name: `--backend` knows only the two inside.
+    External,
 }
 
 impl Backend {
     pub fn name(self) -> &'static str {
         match self {
+            Backend::Builtin => "built-in",
             Backend::Cuda => "cuda",
-            Backend::Vulkan => "vulkan",
+            Backend::External => "external",
         }
     }
-    fn exe(self) -> &'static str {
+
+    /// The word `vdvlt engine --backend` takes for an engine inside.
+    pub fn word(self) -> &'static str {
         match self {
-            Backend::Cuda => "dvlt",
-            Backend::Vulkan => "dvlt-vk",
-        }
-    }
-    /// Source checkouts to look in, beside vdvlt's own.
-    fn checkouts(self) -> &'static [&'static str] {
-        match self {
-            Backend::Cuda => &["dvlt.cu-windows", "dvlt.cu"],
-            Backend::Vulkan => &["dvlt-vk"],
+            Backend::Builtin => "builtin",
+            Backend::Cuda | Backend::External => "cuda",
         }
     }
 }
 
-/// The backend for this run, and why. The rule is about the card, not about
-/// which files happen to be present: an NVIDIA card means CUDA (far faster),
-/// anything else means Vulkan. What was asked for wins over both, and an
-/// engine given by path that is named dvlt-vk says so itself.
-pub fn pick(want: Option<Backend>, engine: Option<&str>, nvidia: bool, macos: bool) -> (Backend, &'static str) {
-    let named_vk = engine
-        .and_then(|e| Path::new(e).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
-        .is_some_and(|s| s.starts_with("dvlt-vk"));
+/// What this machine was found to have.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Seen {
+    /// An NVIDIA card answers nvidia-smi.
+    pub nvidia: bool,
+    /// The CUDA engine inside vdvlt opened a card (`vdvlt engine --probe`).
+    pub cuda: bool,
+}
+
+/// The backend for this run, and why. What was asked for wins. Left to
+/// vdvlt, CUDA comes first: it runs wherever the CUDA engine inside finds a
+/// card it can use. The engine for any card is the backup, for every machine
+/// without an NVIDIA card and for one whose card or driver is older than the
+/// CUDA kernels need. So the same file runs on any computer it is carried
+/// to. A separate engine is used when its path is given, unless the engine
+/// for any card was asked for by name.
+pub fn pick(want: Option<Backend>, engine_given: bool, seen: Seen) -> (Backend, &'static str) {
     match want {
+        Some(Backend::Builtin) => (Backend::Builtin, "asked for"),
+        _ if engine_given => (Backend::External, "an engine was given by path"),
         Some(b) => (b, "asked for"),
-        None if named_vk => (Backend::Vulkan, "the engine given is dvlt-vk"),
-        None if engine.is_some() && !macos => (Backend::Cuda, "an engine was given; --backend vulkan if it is not the CUDA one"),
-        None if nvidia && !macos => (Backend::Cuda, "an NVIDIA card answers"),
-        None if macos => (Backend::Vulkan, "macOS has no CUDA"),
-        None => (Backend::Vulkan, "no NVIDIA card answers"),
+        None if seen.cuda => (Backend::Cuda, "an NVIDIA card answers: CUDA comes first"),
+        None if seen.nvidia => (Backend::Builtin, "the backup: an NVIDIA card answers, but the CUDA engine cannot use it"),
+        None => (Backend::Builtin, "no NVIDIA card answers: this engine runs on any card"),
     }
 }
 
 #[derive(Debug, Default)]
 pub struct Tools {
     pub backend: Backend,
+    /// A separate engine, when one was named. The other two are vdvlt itself.
     pub engine: Option<PathBuf>,
-    /// Folder holding model/ and assets/. The engine runs
-    /// with this as its working directory (it reads assets/logo.txt from there).
+    /// Folder holding a separate engine's model/ and assets/. It runs with
+    /// this as its working directory (it reads assets/logo.txt from there).
     pub home: Option<PathBuf>,
+    /// The weights this run uses (set by `choose`).
     pub weights: Option<PathBuf>,
-    /// Folder to add to the engine's PATH so Windows can load cuBLASLt.
+    /// Weights where vdvlt keeps its own, and beside a separate engine.
+    weights_own: Option<PathBuf>,
+    weights_engine: Option<PathBuf>,
+    /// The card the chosen engine inside vdvlt opened, or why it could not.
+    pub card: Option<Result<String, String>>,
+    /// Folder to add to a separate engine's PATH so Windows can load cuBLASLt.
     pub cublas_dir: Option<PathBuf>,
     pub cublas_found: bool,
     pub vsky: Option<PathBuf>,
@@ -128,39 +153,29 @@ fn brick(name: &str, set: &Option<String>, roots: &[PathBuf], home: Option<&Path
     Ok(first_file(c).or_else(|| on_path(&file)))
 }
 
-pub fn locate(s: &Settings, exe_dir: &Path, backend: Backend) -> Result<Tools, String> {
+/// Everything that can be found, whichever engine ends up running.
+pub fn locate(s: &Settings, exe_dir: &Path) -> Result<Tools, String> {
     let roots = roots(exe_dir);
-    let mut t = Tools { backend, ..Tools::default() };
+    let mut t = Tools::default();
 
-    let file = exe(backend.exe());
-    t.engine = match explicit("the engine", &s.engine)? {
-        Some(p) => Some(p),
-        None => first_file(roots.iter().flat_map(|r| {
-            let mut c = vec![r.join(&file), r.join("engine").join(&file)];
-            for co in backend.checkouts() {
-                c.push(r.join(co).join(&file));
-                c.push(r.join(co).join("build").join(&file));
-                c.push(r.join(co).join("target").join("release").join(&file));
-            }
-            c
-        }))
-        .or_else(|| on_path(&file)),
-    };
+    t.engine = explicit("the engine", &s.engine)?;
 
     if let Some(dir) = t.engine.as_deref().and_then(Path::parent) {
-        // The engine may sit in build/ or target/release/ below its home.
+        // The engine may sit in build/ below its home.
         t.home = dir.ancestors().take(3).find(|d| d.join("model").join("weights.dvlt").is_file()).or(Some(dir)).map(Path::to_path_buf);
     }
     let home = t.home.clone();
     let home = home.as_deref();
 
-    t.weights = match explicit("the weights file", &s.weights)? {
-        Some(p) => Some(p),
-        // Beside the engine, else where vdvlt keeps its own (--fetch puts them there).
-        None => first_file(home.map(|h| h.join("model").join(crate::weights::FILE)).into_iter().chain(crate::weights::homes(exe_dir).into_iter().map(|d| d.join(crate::weights::FILE)))),
-    };
+    let given = explicit("the weights file", &s.weights)?;
+    // Where vdvlt keeps its own (--fetch puts them there); a build run from
+    // target/release finds the model/ of its checkout.
+    t.weights_own = given.clone().or_else(|| {
+        first_file(crate::weights::homes(exe_dir).into_iter().chain(roots.iter().skip(1).map(|r| r.join("model"))).map(|d| d.join(crate::weights::FILE)))
+    });
+    t.weights_engine = given.or_else(|| first_file(home.map(|h| h.join("model").join(crate::weights::FILE))));
 
-    if cfg!(windows) && backend == Backend::Cuda {
+    if cfg!(windows) {
         let beside_engine = t.engine.as_deref().and_then(Path::parent).map(|d| d.join(CUBLAS_DLL).is_file());
         if beside_engine == Some(true) || on_path(CUBLAS_DLL).is_some() {
             t.cublas_found = true;
@@ -169,13 +184,53 @@ pub fn locate(s: &Settings, exe_dir: &Path, backend: Backend) -> Result<Tools, S
             t.cublas_dir = Some(h.to_path_buf());
         }
     } else {
-        t.cublas_found = true; // not needed, or the system loader resolves libcublasLt
+        t.cublas_found = true; // the system loader resolves libcublasLt
     }
 
     t.vsky = brick("vsky", &s.vsky, &roots, home)?;
     t.vppisp = brick("vppisp", &s.vppisp, &roots, home)?;
     t.vfold = brick("vfold", &s.vfold, &roots, home)?;
     Ok(t)
+}
+
+impl Tools {
+    /// Settle on a backend. Each engine prefers the weights nearest to it;
+    /// either takes the other's when it has none.
+    pub fn choose(&mut self, backend: Backend) {
+        self.backend = backend;
+        let (first, second) = match backend {
+            Backend::Builtin | Backend::Cuda => (&self.weights_own, &self.weights_engine),
+            Backend::External => (&self.weights_engine, &self.weights_own),
+        };
+        self.weights = first.clone().or_else(|| second.clone());
+    }
+}
+
+/// Ask one of the engines inside vdvlt which card it would use. It is
+/// started as its own process, as it is for a run: a driver that crashes
+/// while it opens takes that process with it and not this one. Err is why
+/// that engine has no card here, in words that can end a sentence.
+pub fn probe(me: &Path, backend: Backend, tensor_cores: bool) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(me);
+    cmd.args(["engine", "--probe", "--backend", backend.word()]).stdin(Stdio::null());
+    if !tensor_cores {
+        cmd.arg("--no-tensor-cores");
+    }
+    let out = cmd.output().map_err(|e| format!("vdvlt could not start itself again: {e}"))?;
+    match read_probe(&String::from_utf8_lossy(&out.stdout), backend) {
+        Some(answer) => answer,
+        None => Err(format!("the engine stopped while opening the card ({})", out.status)),
+    }
+}
+
+/// One backend's line of `vdvlt engine --probe`: "<word>: <card>", or
+/// "<word>: not usable: <why>". None when it left no line.
+fn read_probe(stdout: &str, backend: Backend) -> Option<Result<String, String>> {
+    let line = stdout.lines().find_map(|l| l.trim().strip_prefix(backend.word())?.strip_prefix(": "))?;
+    Some(match line.strip_prefix(crate::engine::NOT_USABLE) {
+        Some(why) => Err(why.to_string()),
+        None => Ok(line.to_string()),
+    })
 }
 
 /// Start a tool with a harmless argument to see that it loads at all. A
@@ -208,29 +263,35 @@ fn starts(program: &Path, arg: &str, cwd: Option<&Path>, path_prefix: Option<&Pa
 /// Everything this run needs and does not have, each with what to do about it.
 pub fn missing(t: &Tools, route: &Route, s: &Settings) -> Vec<String> {
     let mut m = Vec::new();
-    if cfg!(target_os = "macos") && t.backend == Backend::Cuda {
-        m.push("the CUDA engine needs an NVIDIA card, which macOS does not have: use --backend vulkan with dvlt-vk".into());
-        return m;
-    }
-    match &t.engine {
-        None if t.backend == Backend::Cuda => {
-            m.push("the dvlt engine (CUDA): put it beside vdvlt, or pass --engine, or set VDVLT_ENGINE; --backend vulkan uses dvlt-vk instead, more slowly".into())
-        }
-        None => m.push("the dvlt-vk engine (Vulkan): put it beside vdvlt, or pass --engine, or set VDVLT_ENGINE".into()),
-        Some(_) if !t.cublas_found => {
-            // Without it the engine dies in the Windows loader before printing a word.
-            m.push(format!("{CUBLAS_DLL}: put it beside the engine (it ships in the release archive)"));
-        }
-        Some(e) => {
-            if let Err(why) = starts(e, "-h", t.home.as_deref(), t.cublas_dir.as_deref(), false) {
-                m.push(format!("the {} engine {} {why}", t.backend.name(), e.display()));
+    match t.backend {
+        Backend::Builtin => {
+            if let Some(Err(why)) = &t.card {
+                m.push(format!("a graphics card the engine can use: {why}. It needs Vulkan, DirectX 12 or Metal; a current graphics driver brings one"));
             }
         }
+        Backend::Cuda => {
+            if let Some(Err(why)) = &t.card {
+                m.push(format!("a card for the CUDA engine: {why}. Leave --backend out and vdvlt takes the engine this machine can run"));
+            }
+        }
+        Backend::External => match &t.engine {
+            // `pick` gives this backend only when a path was given.
+            None => m.push("the engine named with --engine".into()),
+            Some(_) if !t.cublas_found => {
+                // Without it the engine dies in the Windows loader before printing a word.
+                m.push(format!("{CUBLAS_DLL}: put it beside the engine given with --engine (it ships in that engine's release archive). Without --engine the engines inside vdvlt run, and need no library"));
+            }
+            Some(e) => {
+                if let Err(why) = starts(e, "-h", t.home.as_deref(), t.cublas_dir.as_deref(), false) {
+                    m.push(format!("the engine {} {why}", e.display()));
+                }
+            }
+        },
     }
     match &t.weights {
         None => m.push(format!("the model weights: vdvlt --fetch downloads and prepares them ({}), or pass --weights", crate::weights::ABOUT)),
-        Some(w) if engine_weights_arg(w, t.home.as_deref()).is_none() => m.push(format!(
-            "the weights at {} cannot be opened by the engine (letters outside ASCII or a very long path): move the engine folder to a plain path",
+        Some(w) if t.backend == Backend::External && engine_weights_arg(w, t.home.as_deref()).is_none() => m.push(format!(
+            "the weights at {} cannot be opened by the engine given with --engine (letters outside ASCII or a very long path): move them to a plain path, or leave --engine out",
             w.display()
         )),
         Some(_) => {}
@@ -254,8 +315,9 @@ pub fn missing(t: &Tools, route: &Route, s: &Settings) -> Vec<String> {
     m
 }
 
-/// The weights path as the engine should be given it: relative to its working
-/// folder when it lies inside it (always plain), else the path itself if plain.
+/// The weights path as a separate engine should be given it: relative to its
+/// working folder when it lies inside it (always plain), else the path itself
+/// if plain. The engines inside vdvlt open any path.
 pub fn engine_weights_arg(weights: &Path, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(rel) = home.and_then(|h| weights.strip_prefix(h).ok()) {
         if crate::stage::plain(rel) {
@@ -292,23 +354,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_card_decides_the_backend_unless_told() {
-        use Backend::{Cuda, Vulkan};
-        // (asked for, engine given, NVIDIA card answers, macOS) -> backend
-        for (want, engine, nvidia, macos, expect) in [
-            (None, None, true, false, Cuda),
-            (None, None, false, false, Vulkan),
-            (None, None, false, true, Vulkan),
-            (None, None, true, true, Vulkan),
-            (Some(Vulkan), None, true, false, Vulkan),
-            (Some(Cuda), None, false, false, Cuda),
-            (None, Some("C:/x/dvlt-vk.exe"), true, false, Vulkan),
-            (None, Some("/opt/DVLT-VK"), true, false, Vulkan),
-            (None, Some("C:/x/dvlt_2026-07-19.exe"), false, false, Cuda),
-            (None, Some("C:/x/engine.exe"), false, true, Vulkan),
-            (Some(Cuda), Some("C:/x/dvlt-vk.exe"), true, false, Cuda),
+    fn the_machine_decides_the_backend_unless_told() {
+        use Backend::{Builtin, Cuda, External};
+        let seen = |nvidia, cuda| Seen { nvidia, cuda };
+        // (asked for, engine given by path, nvidia-smi answers, the CUDA engine inside has a card) -> backend
+        for (want, given, nvidia, cuda, expect) in [
+            (None, false, true, true, Cuda),
+            // A card older than the CUDA kernels: nvidia-smi answers, the engine does not.
+            (None, false, true, false, Builtin),
+            // nvidia-smi is not installed everywhere the driver is.
+            (None, false, false, true, Cuda),
+            (None, false, false, false, Builtin),
+            // A separate engine only ever by its path.
+            (None, true, true, true, External),
+            (None, true, false, false, External),
+            (Some(Cuda), true, true, true, External),
+            (Some(Builtin), true, true, true, Builtin),
+            (Some(Builtin), false, true, true, Builtin),
+            // Asked for by name where it cannot run: said so, not swapped.
+            (Some(Cuda), false, false, false, Cuda),
         ] {
-            assert_eq!(pick(want, engine, nvidia, macos).0, expect, "{want:?} {engine:?} nvidia={nvidia} macos={macos}");
+            assert_eq!(pick(want, given, seen(nvidia, cuda)).0, expect, "{want:?} given={given} nvidia={nvidia} cuda={cuda}");
         }
+    }
+
+    #[test]
+    fn a_probe_line_is_read_for_the_backend_asked_about() {
+        let out = "cuda: not usable: no NVIDIA driver on this machine (nvcuda.dll is not found)\nbuiltin: Vulkan: Some Card, tensor cores\n";
+        assert_eq!(read_probe(out, Backend::Builtin), Some(Ok("Vulkan: Some Card, tensor cores".to_string())));
+        assert_eq!(read_probe(out, Backend::Cuda), Some(Err("no NVIDIA driver on this machine (nvcuda.dll is not found)".to_string())));
+        // A driver that took the process down before it could answer.
+        assert_eq!(read_probe("", Backend::Cuda), None);
+        assert_eq!(read_probe("builtin: Vulkan: Some Card\n", Backend::Cuda), None);
+    }
+
+    #[test]
+    fn each_engine_takes_the_weights_nearest_to_it() {
+        let (own, theirs) = (PathBuf::from("vdvlt/model/weights.dvlt"), PathBuf::from("engine/model/weights.dvlt"));
+        let mut t = Tools { weights_own: Some(own.clone()), weights_engine: Some(theirs.clone()), ..Tools::default() };
+        for inside in [Backend::Builtin, Backend::Cuda] {
+            t.choose(inside);
+            assert_eq!(t.weights.as_ref(), Some(&own));
+        }
+        t.choose(Backend::External);
+        assert_eq!(t.weights.as_ref(), Some(&theirs));
+        t.weights_engine = None;
+        t.choose(Backend::External);
+        assert_eq!(t.weights.as_ref(), Some(&own), "one copy serves all");
     }
 }

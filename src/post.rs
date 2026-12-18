@@ -12,7 +12,11 @@ use crate::pose::{self, Pose};
 use std::path::{Path, PathBuf};
 
 pub const FORMATS: [&str; 8] = ["ply", "glb", "las", "xyz", "pcd", "npz", "colmap", "transforms"];
-pub const DEFAULT_FORMATS: &str = "ply,glb,las";
+/// What the tools around vdvlt read: ply for point-cloud tools (vground,
+/// vwire), glb to look at, las for GIS, colmap for trainers (vperf-gs,
+/// COLMAP itself), transforms for camera-aware tools. xyz, pcd and npz are
+/// large and nothing here reads them: they are written when asked for.
+pub const DEFAULT_FORMATS: &str = "ply,glb,las,colmap,transforms";
 
 pub struct Job<'a> {
     pub out: &'a Path,
@@ -297,8 +301,7 @@ fn write_poses_upright(path: &Path, poses: &[Pose], r: &M3) -> Result<(), String
 
 pub fn run(job: &Job) -> Result<(), String> {
     let out = job.out;
-    let want = parse_formats(job.formats.unwrap_or(DEFAULT_FORMATS))?;
-    let has = |f: &str| want.contains(&f);
+    let mut want = parse_formats(job.formats.unwrap_or(DEFAULT_FORMATS))?;
     for f in ["scene.ply", "poses.json"] {
         if !out.join(f).is_file() {
             return Err(format!("{} not found: the engine did not finish in this folder", out.join(f).display()));
@@ -325,7 +328,10 @@ pub fn run(job: &Job) -> Result<(), String> {
     let name = |i: usize, ext: &str| format!("frame_{i:05}{ext}");
     let k0 = &poses[0].k;
     let work = ((k0[2] * 2.0).round_ties_even().max(1.0) as u32, (k0[5] * 2.0).round_ties_even().max(1.0) as u32);
-    let cameras = has("colmap") || has("transforms");
+    let cameras = want.contains(&"colmap") || want.contains(&"transforms");
+    // Set when the camera exports cannot be written. The rest still is: a
+    // reconstruction is not thrown away over one odd photo.
+    let mut no_cameras: Option<String> = None;
     let mut infos: Vec<img::Info> = Vec::new();
     let mut cams: Vec<Cam> = Vec::new();
     if let Some(images) = job.images {
@@ -341,11 +347,12 @@ pub fn run(job: &Job) -> Result<(), String> {
                 infos.push(img::info(p)?);
             }
             if let Some(i) = infos.iter().position(|i| matches!(i.orientation, 2 | 4 | 5 | 7)) {
-                return Err(format!(
-                    "{} is stored mirrored (EXIF orientation {}), which no camera pose can describe; re-save it upright, or drop colmap and transforms from the formats",
+                no_cameras = Some(format!(
+                    "colmap and transforms were not written: {} is stored mirrored (EXIF orientation {}), which no camera pose can describe. Re-save it upright and run vdvlt --post on this folder. Everything else was written",
                     images[i].display(),
                     infos[i].orientation
                 ));
+                want.retain(|f| *f != "colmap" && *f != "transforms");
             }
             let up0 = infos[0].upright();
             say!("  source: {} images at {}x{}", images.len(), up0.0, up0.1);
@@ -355,10 +362,11 @@ pub fn run(job: &Job) -> Result<(), String> {
         }
     }
 
+    let has = |f: &str| want.contains(&f);
     say!("  finding up");
     let r_fix = upright_rotation(&cloud.xyz, &poses)?;
     let poses_up: Vec<Pose> = poses.iter().map(|p| rotate_pose(p, &r_fix)).collect();
-    if cameras {
+    if cameras && no_cameras.is_none() {
         for (i, p) in poses_up.iter().enumerate() {
             cams.push(match job.images {
                 Some(images) => {
@@ -430,7 +438,7 @@ pub fn run(job: &Job) -> Result<(), String> {
     if !skipped.is_empty() {
         say!("  not written: {} (ask with -f, for example -f all)", skipped.join(", "));
     }
-    Ok(())
+    no_cameras.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

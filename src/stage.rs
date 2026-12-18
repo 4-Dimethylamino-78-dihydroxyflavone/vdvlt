@@ -1,13 +1,15 @@
-//! Paths the engine can open.
+//! Paths a separate engine can open.
 //!
-//! The engine opens files through the narrow C runtime: on Windows a path
-//! with characters outside the system code page, or longer than 260 bytes,
-//! cannot be opened, and its list files are plain bytes with one path per
-//! line. vdvlt itself has neither limit. So everything the engine touches is
-//! given a plain name: printable ASCII and short. Frames that do not have one
-//! are hard-linked (copied when the file system cannot link) under numbered
-//! names; an output folder that does not have one is replaced by a plain
-//! working folder whose contents are moved into place afterwards.
+//! A dvlt.cu engine given with --engine opens files through the narrow C
+//! runtime: on Windows a path with characters outside the system code page,
+//! or longer than 260 bytes, cannot be opened, and its list files are plain
+//! bytes with one path per line. vdvlt and the engines inside it have
+//! neither limit. So when a separate engine runs (`narrow`), everything it
+//! touches is given a plain name:
+//! printable ASCII and short. Frames that do not have one are hard-linked
+//! (copied when the file system cannot link) under numbered names; an output
+//! folder that does not have one is replaced by a plain working folder whose
+//! contents are moved into place afterwards.
 
 use crate::fsx;
 use std::path::{Path, PathBuf};
@@ -27,10 +29,11 @@ pub fn plain_dir(p: &Path) -> bool {
 }
 
 /// Why these frames cannot be handed over as they are, if they cannot.
+/// `narrow`: a separate engine runs, which opens plain names only.
 /// `by_stem`: vsky and vppisp name their outputs `<stem>.jpg`, so two frames
 /// with one stem would overwrite each other there.
-pub fn why_stage(frames: &[PathBuf], by_stem: bool) -> Option<String> {
-    let odd = frames.iter().filter(|p| !plain(p)).count();
+pub fn why_stage(frames: &[PathBuf], by_stem: bool, narrow: bool) -> Option<String> {
+    let odd = frames.iter().filter(|p| narrow && !plain(p)).count();
     if odd > 0 {
         return Some(format!("{odd} of {} frames have names the engine cannot open (letters outside ASCII, or very long paths)", frames.len()));
     }
@@ -81,11 +84,11 @@ pub fn write_list(list: &Path, frames: &[PathBuf]) -> Result<(), String> {
     fsx::write_text(list, &text)
 }
 
-/// A plain folder for everything the engine reads and writes on the way.
-/// Returns the folder and whether it is a stand-in (true: the output folder
-/// itself is not plain, so the engine must write here and results get moved).
-pub fn work_dir(out: &Path) -> Result<(PathBuf, bool), String> {
-    if plain_dir(out) {
+/// A folder for everything read and written on the way. Returns the folder
+/// and whether it is a stand-in (true: a separate engine runs and the output
+/// folder is not plain, so it must write here and the results get moved).
+pub fn work_dir(out: &Path, narrow: bool) -> Result<(PathBuf, bool), String> {
+    if !narrow || plain_dir(out) {
         return Ok((out.join("prep"), false));
     }
     let name = format!("vdvlt-work-{}", std::process::id());
@@ -98,7 +101,7 @@ pub fn work_dir(out: &Path) -> Result<(PathBuf, bool), String> {
         }
     }
     Err(format!(
-        "the output folder {} has letters outside ASCII or a very long path, which the engine cannot write to, and no plain folder was found to work in instead; pass -o with a short path of plain letters",
+        "the output folder {} has letters outside ASCII or a very long path, which the engine given with --engine cannot write to, and no plain folder was found to work in instead; pass -o with a short path of plain letters, or leave --engine out",
         out.display()
     ))
 }
@@ -126,7 +129,8 @@ mod tests {
         for (i, f) in frames.iter().enumerate() {
             std::fs::write(f, [i as u8; 4]).unwrap();
         }
-        assert!(why_stage(&frames, false).unwrap().contains("2 of 2"));
+        assert!(why_stage(&frames, false, true).unwrap().contains("2 of 2"));
+        assert!(why_stage(&frames, false, false).is_none(), "the engine inside vdvlt opens any name");
         let linked = link_frames(&frames, &d.join("frames")).unwrap();
         assert_eq!(linked.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["000000.jpg", "000001.png"]);
         assert_eq!(std::fs::read(&linked[1]).unwrap(), [1; 4]);
@@ -140,17 +144,18 @@ mod tests {
     #[test]
     fn shared_stems_matter_only_to_the_stem_named_tools() {
         let f = [PathBuf::from("C:/a/x.jpg"), PathBuf::from("C:/b/X.png")];
-        assert!(why_stage(&f, false).is_none());
-        assert!(why_stage(&f, true).is_some());
+        assert!(why_stage(&f, false, true).is_none());
+        assert!(why_stage(&f, true, true).is_some() && why_stage(&f, true, false).is_some());
     }
 
     #[test]
     fn an_output_with_odd_letters_gets_a_plain_stand_in() {
         let d = fsx::test_dir("workdir");
-        let (w, stand_in) = work_dir(&d.join("out")).unwrap();
+        let (w, stand_in) = work_dir(&d.join("out"), true).unwrap();
         assert_eq!((w, stand_in), (d.join("out").join("prep"), false));
         let odd = d.join("sortie \u{e9}t\u{e9}");
-        let (w, stand_in) = work_dir(&odd).unwrap();
+        assert_eq!(work_dir(&odd, false).unwrap(), (odd.join("prep"), false), "only a separate engine needs a stand-in");
+        let (w, stand_in) = work_dir(&odd, true).unwrap();
         assert!(stand_in && plain(&w) && w.is_dir(), "{}", w.display());
         let _ = std::fs::remove_dir_all(w);
         let _ = std::fs::remove_dir_all(d);

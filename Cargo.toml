@@ -1,13 +1,23 @@
 [package]
 name = "vdvlt"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Photos in, point cloud and camera poses out: the dvlt engine as one command"
+description = "Photos in, point cloud and camera poses out: NVIDIA's DVLT as one executable, on any GPU"
 license = "Apache-2.0"
 publish = false
 
-# No dependencies: std only, like vground.
 [dependencies]
+# The engine: the model as compute shaders, through Vulkan, DirectX 12 or
+# Metal. Same versions as dvlt-vk, whose kernels these are: one shader dialect.
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "metal", "wgsl"] }
+pollster = "1.0.1"
+bytemuck = "1.25.1"
+# The 253 MB weight file is mapped, not read: its bf16 matrices go from the
+# page cache to the card with no copy in between.
+memmap2 = "0.9.12"
+# Reading the photos. Same decoders as vloopmap, vfold and vsky.
+jpeg-decoder = { version = "0.3.2", default-features = false }
+png = "0.17"
 
 [profile.release]
 opt-level = 3

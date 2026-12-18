@@ -1,0 +1,4 @@
+# The compiled CUDA kernels: bytes, never line endings to convert.
+*.fatbin binary
+# Shell scripts keep their line feeds on every checkout.
+*.sh text eol=lf

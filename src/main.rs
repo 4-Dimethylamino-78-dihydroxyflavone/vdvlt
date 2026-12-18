@@ -1,4 +1,6 @@
-//! vdvlt: the dvlt engine as one command.
+//! vdvlt: photos in, point cloud and camera poses out. NVIDIA's DVLT as one
+//! executable: the pipeline (this file), the model (src/engine) and every
+//! export, with nothing else to install.
 //!
 //! stdout carries the answer (the output folder); everything else goes to
 //! stderr with a `[vdvlt]` prefix. Exit 0 on success, 1 on any failure.
@@ -11,6 +13,7 @@ macro_rules! say {
 
 mod args;
 mod cfg;
+mod engine;
 mod export;
 mod frames;
 mod fsx;
@@ -31,11 +34,13 @@ mod win;
 
 use plan::{Existing, Route};
 use scan::Input;
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
+use tools::Backend;
 
 fn main() -> ExitCode {
     // Started by a drop or a double-click: the window closes when we exit,
@@ -68,6 +73,11 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         .skip(1)
         .map(|a| a.into_string().map_err(|a| format!("an argument is not valid Unicode: {}", a.to_string_lossy())))
         .collect::<Result<_, _>>()?;
+    // The model stage: this same program, started again by the pipeline below.
+    if argv.first().map(String::as_str) == Some("engine") {
+        *wait = false;
+        return engine::main(&argv[1..]);
+    }
     let cli = args::parse(argv)?;
     if cli.yes {
         *wait = false;
@@ -91,6 +101,9 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         say!("wrote {}", path.display());
         return Ok(());
     }
+    if cli.check {
+        return engine::main(&["--check".to_string()]);
+    }
     if let Some(src) = &cli.convert {
         println!("{}", weights::convert_local(&scan::absolute(src)?, &exe_dir)?.display());
         return Ok(());
@@ -108,14 +121,15 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         None => cfg::File::new(),
     };
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let s = cfg::merge(&cli, &file, &env)?;
+    let mut s = cfg::merge(&cli, &file, &env)?;
     // A misspelt format is found now, not after the reconstruction.
     let want = post::parse_formats(s.formats.as_deref().unwrap_or(post::DEFAULT_FORMATS))?;
 
     if cli.fetch && !have_input && cli.post.is_none() {
         // Only the weights were asked for.
-        let (backend, _) = tools::pick(s.backend, s.engine.as_deref(), tools::vram_mib().is_some(), cfg!(target_os = "macos"));
-        let path = match tools::locate(&s, &exe_dir, backend)?.weights {
+        let mut t = tools::locate(&s, &exe_dir)?;
+        t.choose(s.backend.unwrap_or_default());
+        let path = match t.weights {
             Some(p) => {
                 say!("the weights are already here: {}", p.display());
                 p
@@ -168,8 +182,30 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
             Input::Files(_) => "no images given".into(),
         });
     }
+    // Look at the machine, then choose the engine: the same file has to run
+    // on whatever computer it is carried to. CUDA comes first wherever the
+    // CUDA engine inside finds a card it can use, so it is asked first,
+    // unless the choice was taken away by name or by an engine's path.
     let smi = tools::vram_mib();
-    let (backend, backend_why) = tools::pick(s.backend, s.engine.as_deref(), smi.is_some(), cfg!(target_os = "macos"));
+    let mut t = tools::locate(&s, &exe_dir)?;
+    let nvidia = smi.is_some() && !cfg!(target_os = "macos");
+    let auto = s.backend.is_none() && s.engine.is_none();
+    let cuda = (s.engine.is_none() && s.backend != Some(Backend::Builtin)).then(|| tools::probe(&exe, Backend::Cuda, s.tensor_cores));
+    let seen = tools::Seen { nvidia, cuda: matches!(cuda, Some(Ok(_))) };
+    let (backend, backend_why) = tools::pick(s.backend, s.engine.is_some(), seen);
+    t.choose(backend);
+    // An NVIDIA machine on the backup is told why.
+    let cuda_gap = match (&cuda, backend) {
+        (Some(Err(why)), Backend::Builtin) if nvidia => Some(why.clone()),
+        _ => None,
+    };
+    t.card = match backend {
+        Backend::Cuda => cuda,
+        Backend::Builtin => Some(tools::probe(&exe, Backend::Builtin, s.tensor_cores)),
+        Backend::External => None,
+    };
+    // Only a separate engine is limited to short names of plain letters.
+    let narrow = backend == Backend::External;
     let (vram, vram_note) = match &cli.vram {
         Some(v) => (v.parse::<i64>().map_err(|_| format!("--vram must be a whole number of MiB, got: {v}"))?, " (--vram)".to_string()),
         None => match smi {
@@ -179,7 +215,7 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
             // what an idle desktop holds, and the limits were tuned with it.
             Some((total, free)) if free + 1024 < total => (free + 1024, format!(" usable of {total} (other programs hold {} MiB)", total - free)),
             Some((total, _)) => (total, String::new()),
-            None if backend == tools::Backend::Cuda => (16_384, " (assumed: nvidia-smi did not answer)".to_string()),
+            None if backend != Backend::Builtin => (16_384, " (assumed: nvidia-smi did not answer)".to_string()),
             // Any card at all: guess low, and say that it is a guess.
             None => (8_192, " (assumed: this card's memory is not known; pass --vram <MiB>)".to_string()),
         },
@@ -222,7 +258,6 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         }
     }
 
-    let mut t = tools::locate(&s, &exe_dir, backend)?;
     if t.weights.is_none() {
         // First run on this machine. Asked for, or offered to a person; never silently.
         let mut go = cli.fetch;
@@ -235,12 +270,21 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
             go = !line.trim().eq_ignore_ascii_case("q");
         }
         if go {
-            weights::fetch(&exe_dir)?;
-            t = tools::locate(&s, &exe_dir, backend)?;
+            t.weights = Some(weights::fetch(&exe_dir)?);
         }
     }
+    // A step left to vdvlt runs when its tool is here.
+    let mut absent = Vec::new();
+    if s.sky_auto && t.vsky.is_none() {
+        s.sky = false;
+        absent.push("vsky (sky removal)");
+    }
+    if s.ppisp_auto && t.vppisp.is_none() {
+        s.ppisp = false;
+        absent.push("vppisp (even exposure and colour)");
+    }
     let fold = matches!(route, Route::Fold { .. });
-    let why_stage = stage::why_stage(&all, s.sky || s.ppisp);
+    let why_stage = stage::why_stage(&all, s.sky || s.ppisp, narrow);
     // vfold reads a folder. A plain folder is handed over as it is; a list,
     // loose files or odd names go through numbered links.
     let folder = match &input {
@@ -269,8 +313,8 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     if let Some(n) = &existing_note {
         say!("         {n}");
     }
-    if !stage::plain_dir(&out) {
-        say!("         the engine cannot write to this path (letters outside ASCII, or very long): it works in a plain folder and the result is moved here");
+    if narrow && !stage::plain_dir(&out) {
+        say!("         the engine given with --engine cannot write to this path (letters outside ASCII, or very long): it works in a plain folder and the result is moved here");
     }
     say!(
         "settings conf {}, loop_steps {}, formats {formats}, sky {}, ppisp {}{}",
@@ -280,6 +324,9 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         if s.ppisp { "on" } else { "off" },
         if s.preset { "  (-d preset)" } else { "" }
     );
+    if !absent.is_empty() {
+        say!("         not found, so left out: {} (beside vdvlt or on PATH, they run by default)", absent.join(", "));
+    }
     say!(
         "gpu      {vram} MiB{vram_note}: 504 px to {} frames, 448 to {}, 392 to {}, 336 to {}",
         limits.n504, limits.n448, limits.n392, limits.nmax
@@ -293,7 +340,14 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         Route::Refuse(_) => {}
     }
     say!("backend  {} ({backend_why})", backend.name());
-    say!("engine   {}", show(&t.engine));
+    if let Some(gap) = &cuda_gap {
+        say!("         CUDA is the faster one on an NVIDIA card, and is not used here: {gap}");
+    }
+    match (backend, &t.card) {
+        (Backend::External, _) => say!("engine   {}", show(&t.engine)),
+        (_, Some(Ok(card))) => say!("engine   inside vdvlt, on {card}"),
+        (_, _) => say!("engine   inside vdvlt: no card it can use"),
+    }
     say!("weights  {}", show(&t.weights));
     for (on, name, path) in [(fold, "vfold   ", &t.vfold), (s.sky, "vsky    ", &t.vsky), (s.ppisp, "vppisp  ", &t.vppisp)] {
         if on {
@@ -343,10 +397,10 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     );
     let mut r = run::Runner::new(&out, &header)?;
     r.path_prefix = t.cublas_dir.clone();
-    let (work, stand_in) = stage::work_dir(&out)?;
+    let (work, stand_in) = stage::work_dir(&out, narrow)?;
     std::fs::create_dir_all(&work).map_err(|e| format!("cannot create the working folder {}: {}", work.display(), fsx::explain(&e)))?;
 
-    let job = Job { all: &all, folder, staged, route: &route, limits: &limits, s: &s, t: &t, out: &out, work: &work, stand_in };
+    let job = Job { all: &all, folder, staged, route: &route, limits: &limits, s: &s, t: &t, out: &out, work: &work, stand_in, me: &exe, backend: Cell::new(backend), auto };
     if let Err(e) = pipeline(&job, &mut r) {
         r.note(&format!("\nFAILED: {e}"));
         say!("the working folder is kept for a look: {}", work.display());
@@ -378,20 +432,47 @@ struct Job<'a> {
     out: &'a Path,
     work: &'a Path,
     stand_in: bool,
+    /// This executable: the engine inside it is started as `<me> engine ...`.
+    me: &'a Path,
+    /// The engine in use. A run that chose CUDA by itself moves to the
+    /// engine for any card if CUDA turns out not to work here.
+    backend: Cell<Backend>,
+    /// The backend was left to vdvlt.
+    auto: bool,
 }
 
-/// The engine, stepping down the resolution ladder when the card runs out of
-/// memory after all (another program took some since the plan was made).
+/// The model stage, stepping down the resolution ladder when the card runs
+/// out of memory after all (another program took some since the plan was
+/// made). Every engine takes the same arguments; the ones inside vdvlt are
+/// this executable started again with `engine --backend <name>` in front.
 fn engine(j: &Job, r: &mut run::Runner, label: &str, into: &Path, conf: &str, size: &mut u32, list: &Path) -> Result<(), String> {
-    let (exe, home) = (j.t.engine.as_deref().unwrap(), j.t.home.as_deref());
-    let weights = tools::engine_weights_arg(j.t.weights.as_deref().unwrap(), home).unwrap();
     std::fs::create_dir_all(into).map_err(|e| format!("cannot create {}: {}", into.display(), fsx::explain(&e)))?;
+    let all_weights = j.t.weights.as_deref().unwrap();
     loop {
-        let a = [os("-b"), os("-w"), os(&weights), os("-o"), os(into), os("-c"), os(conf), os("-s"), os(size.to_string()), os("-k"), os(j.s.k.to_string()), os(list)];
+        let backend = j.backend.get();
+        let own = backend != Backend::External;
+        let (exe, home) = if own { (j.me, None) } else { (j.t.engine.as_deref().unwrap(), j.t.home.as_deref()) };
+        let mut a = Vec::new();
+        if own {
+            a.extend([os("engine"), os("--backend"), os(backend.word())]);
+            if !j.s.tensor_cores {
+                a.push(os("--no-tensor-cores"));
+            }
+        }
+        let weights = if own { all_weights.to_path_buf() } else { tools::engine_weights_arg(all_weights, home).unwrap() };
+        a.extend([os("-b"), os("-w"), os(&weights), os("-o"), os(into), os("-c"), os(conf), os("-s"), os(size.to_string()), os("-k"), os(j.s.k.to_string()), os(list)]);
         let Err(e) = r.stage(label, exe, &a, home) else {
             return Ok(());
         };
         if !out_of_memory(&r.last_stderr) {
+            // The card opened and took the kernels when the plan was made; a
+            // driver that then refuses a step is found only by running.
+            if backend == Backend::Cuda && j.auto {
+                say!("the CUDA engine did not finish on this machine: going on with the engine for any card");
+                r.note("the CUDA engine failed: going on with the engine for any card");
+                j.backend.set(Backend::Builtin);
+                continue;
+            }
             return Err(e);
         }
         match plan::smaller(*size) {
@@ -405,29 +486,44 @@ fn engine(j: &Job, r: &mut run::Runner, label: &str, into: &Path, conf: &str, si
     }
 }
 
-/// The engine says the card is full in three ways: CUDA's own error string,
-/// its arena refusing to start, and its arena running over (include/arena.h,
-/// include/cuda_util.h). All three mean the same thing: fewer pixels.
+/// A separate dvlt.cu engine says the card is full in three ways: CUDA's own
+/// error string, its arena refusing to start, and its arena running over.
+/// The engines inside vdvlt say "out of memory" (src/engine/wg.rs,
+/// src/engine/cuda.rs). All mean the same thing: fewer pixels.
 fn out_of_memory(stderr: &str) -> bool {
     let s = stderr.to_ascii_lowercase();
     ["out of memory", "arena overflow", "arena: could not allocate"].iter().any(|m| s.contains(m))
 }
 
-/// The frames a brick wrote, checked: same count, and names the engine can open.
-fn brick_frames(dir: &Path, who: &str, want: usize) -> Result<PathBuf, String> {
+/// The frames a brick wrote, checked: same count, and (`narrow`: a separate
+/// engine runs) names that engine can open.
+fn brick_frames(dir: &Path, who: &str, want: usize, narrow: bool) -> Result<PathBuf, String> {
     let list = dir.join("images.txt");
     let v = frames::from_list(&list).map_err(|e| format!("{who} did not leave a usable images.txt: {e}"))?;
     if v.len() != want {
         return Err(format!("{who} returned {} frames for {want}: poses pair with frames by position, so the run stops here", v.len()));
     }
-    if let Some(bad) = v.iter().find(|p| !stage::plain(p)) {
-        return Err(format!("{who} wrote a frame the engine cannot open: {}", bad.display()));
+    if let Some(bad) = v.iter().find(|p| narrow && !stage::plain(p)) {
+        return Err(format!("{who} wrote a frame the engine given with --engine cannot open: {}", bad.display()));
     }
     Ok(list)
 }
 
+/// Whether EXIF says every photo had the same shutter, aperture and ISO.
+/// Photos that do not say (video frames, PNGs) are taken to differ.
+fn one_exposure(photos: &[PathBuf]) -> bool {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for p in photos {
+        let Some(ev) = img::exposure(p) else { return false };
+        (lo, hi) = (lo.min(ev), hi.max(ev));
+    }
+    hi - lo < 0.05
+}
+
 fn pipeline(j: &Job, r: &mut run::Runner) -> Result<(), String> {
     let (s, t, out, work) = (j.s, j.t, j.out, j.work);
+    // Decided before the first stage: a later move to the other engine keeps the plain names.
+    let narrow = j.backend.get() == Backend::External;
     let linked = work.join("frames");
     let mut current: Vec<PathBuf> = if j.staged { stage::link_frames(j.all, &linked)? } else { j.all.to_vec() };
     let mut size = match j.route {
@@ -467,26 +563,32 @@ fn pipeline(j: &Job, r: &mut run::Runner) -> Result<(), String> {
     // exports refer to: corrected but never keyed, because a trainer must not
     // learn a black sky.
     let mut imgs = list.clone();
+    // Left to vdvlt, the colour step costs a second engine pass: not for photos
+    // that were all exposed alike.
+    let ppisp = s.ppisp && !(s.ppisp_auto && one_exposure(&used));
+    if s.ppisp && !ppisp {
+        say!("every photo was shot at one exposure: the colour step is left out (--ppisp runs it anyway)");
+    }
     let mut color = used;
-    if s.ppisp {
+    if ppisp {
         let mut pass1 = list.clone();
         if s.sky {
             let a = [os(&list), os("--masks"), os(work.join("masks")), os("--key"), os(work.join("keyed_raw"))];
             r.stage("sky keying for the first pass (vsky)", t.vsky.as_deref().unwrap(), &a, None)?;
-            pass1 = brick_frames(&work.join("keyed_raw"), "vsky", n)?;
+            pass1 = brick_frames(&work.join("keyed_raw"), "vsky", n, narrow)?;
         }
         // The first pass only supplies correspondences, and vppisp
         // z-buffers this cloud: conf 0.1 keeps occluders whole.
         engine(j, r, "first pass for photometric calibration", &work.join("pass1"), "0.1", &mut size, &pass1)?;
         let a = [os(&list), os("--recon"), os(work.join("pass1")), os("--size"), os(size.to_string()), os("--out"), os(work.join("ppisp"))];
         r.stage("photometric compensation (vppisp)", t.vppisp.as_deref().unwrap(), &a, None)?;
-        imgs = brick_frames(&work.join("ppisp"), "vppisp", n)?;
+        imgs = brick_frames(&work.join("ppisp"), "vppisp", n, narrow)?;
         color = frames::from_list(&imgs)?;
     }
     if s.sky {
         let a = [os(&imgs), os("--masks"), os(work.join("masks")), os("--key"), os(work.join("keyed"))];
         r.stage("sky keying (vsky)", t.vsky.as_deref().unwrap(), &a, None)?;
-        imgs = brick_frames(&work.join("keyed"), "vsky", n)?;
+        imgs = brick_frames(&work.join("keyed"), "vsky", n, narrow)?;
     }
     let into = if j.stand_in { work.join("out") } else { out.to_path_buf() };
     engine(j, r, "reconstruction", &into, &s.conf, &mut size, &imgs)?;
@@ -535,11 +637,17 @@ mod tests {
     /// so every message, stays ASCII.
     #[test]
     fn every_source_file_is_ascii() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for e in std::fs::read_dir(dir).unwrap().flatten() {
-            let text = std::fs::read(e.path()).unwrap();
-            let at = text.iter().position(|b| !b.is_ascii());
-            assert!(at.is_none(), "{} has a non-ASCII byte at offset {}", e.path().display(), at.unwrap());
+        fn walk(dir: &std::path::Path) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                if e.path().is_dir() {
+                    walk(&e.path());
+                    continue;
+                }
+                let text = std::fs::read(e.path()).unwrap();
+                let at = text.iter().position(|b| !b.is_ascii());
+                assert!(at.is_none(), "{} has a non-ASCII byte at offset {}", e.path().display(), at.unwrap());
+            }
         }
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     }
 }

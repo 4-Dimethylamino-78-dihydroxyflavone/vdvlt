@@ -5,8 +5,20 @@ use crate::scan::Input;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Frame limits for one card. Tuned on 16 GB and scaled by the memory left
-/// after a fixed ~2 GB (measured: 36 frames at 504 px = 6.0 GB, 80 = 11.6 GB).
+/// Frame limits for one card. Tuned on 16 GB with the CUDA engine and scaled
+/// by the memory left after a fixed ~2 GB (measured: 36 frames at 504 px =
+/// 6.0 GB, 80 = 11.6 GB).
+///
+/// The engine inside vdvlt needs less, so the same limits hold for it with
+/// room to spare. Measured 2026-12-18 on an RTX 4060 Ti, 4:3 photos (the
+/// heaviest shape), 16 loop steps, peak over what the card held before:
+///
+///     6 at 504   1.0 GiB      80 at 504   6.3 GiB
+///    24 at 504   2.4 GiB     110 at 448   7.0 GiB
+///    56 at 504   4.9 GiB     120 at 336   4.7 GiB
+///
+/// which is about 0.6 GiB and 78 KiB a token. How far past these limits it
+/// could go has not been tried.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
     pub n504: i64,

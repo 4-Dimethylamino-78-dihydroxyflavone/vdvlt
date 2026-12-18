@@ -1,6 +1,6 @@
 # ADR-0001: An engine brick and one front door
 
-**Status:** Accepted in part (shape and screen decided 2026-12-07; front-door name open)
+**Status:** Accepted in part (shape and screen decided 2026-12-07; front-door name open; the engine moved inside the brick 2026-12-18, see the last revision)
 **Date:** 2026-12-07
 **Deciders:** maintainer
 
@@ -175,7 +175,7 @@ Dropped: the hard-wired two-tool pipeline, the second copy of `reconstruct.bat`'
 17. [ ] Tag-driven release: small exe plus a `full` archive per system.
 18. [x] Spike for ADR-0002. The wgpu port moved out of this repository on 2026-12-08 and is its own project, `dvlt-vk` (roles: revision 2026-12-08 below).
 19. [x] Backend chosen by the machine (`--backend auto|cuda|vulkan`; NVIDIA card means CUDA, anything else Vulkan); the contract an engine must meet is `docs/BACKEND.md`. Tested with the real CUDA engine and a stand-in Vulkan engine.
-20. [ ] `dvlt-vk` meets `docs/BACKEND.md` (reads photos from a list, same arguments); then measure its frames-per-size limits.
+20. [x] Done another way on 2026-12-18: the port's kernels went into `vdvlt` together with a photo reader, instead of `dvlt-vk` growing one. Its memory was measured at the existing limits (revision 2026-12-18 below).
 
 ## Revision 2026-12-07: the long route is dropped
 
@@ -195,3 +195,27 @@ Two names, two jobs, fixed by the maintainer:
 - **`dvlt-vk` is the Vulkan port of dvlt.cu**, the working CUDA engine by yassa9. It is an engine, not a brick: same model, same outputs, another GPU API. No pipeline logic goes into it.
 
 **What follows.** The CUDA `dvlt` binary and `dvlt-vk` are two backends for the same model behind one seam in `vdvlt`, and `vdvlt` picks between them by the machine it runs on (the maintainer's plan, 2026-12-08): CUDA where an NVIDIA card answers, Vulkan elsewhere, `--backend` to override. A backend is correct when its output matches the CUDA engine's, judged by rendered views as well as numbers. Of the two candidates listed for ADR-0002, the wgpu port is the one being built; the ONNX Runtime one is not being pursued for now.
+
+## Revision 2026-12-18: the brick carries its engine
+
+**What changed.** `vdvlt` no longer needs an engine that is downloaded separately. The model is inside the executable: `src/engine` holds the kernels of the `dvlt-vk` port (commit 3c52fd9) and a photo reader ported from dvlt.cu's `dvlt_preprocess.h`, and runs them through wgpu on Vulkan, DirectX 12 or Metal. The model stage is still a process of its own, `vdvlt engine ...`: the executable started again, which is the self re-execution planned for the front door, used here first. The CUDA `dvlt` binary stays, in `engine/` beside `vdvlt`, and has priority: `--backend auto` looks at the machine at the start of every run and uses CUDA wherever an NVIDIA card answers and that binary starts. The engine inside is the backup, for every machine without an NVIDIA card, and for an NVIDIA machine whose CUDA engine is missing or fails to run.
+
+**Why.** The maintainer's call, 2026-12-18: the brick should be a standalone operator, one package that runs everything it needs on Windows, macOS or Linux, the more so as the whole v family is meant to work from one folder of sibling tools. Release 0.1.0 was not that. Its instructions began with a 329 MB download from another repository, for NVIDIA cards under Windows only, and `vdvlt` on any other machine planned a run and then failed at the reconstruction step. Both engines in one folder, chosen by looking at the machine, is compatibility everywhere from the first release that has it.
+
+**What it costs.**
+
+- `vdvlt` had no dependencies and now has wgpu and five small libraries (82 crates in all on Windows, each permissively licensed). The executable is 7.8 MB.
+- The model code lives in two places. `dvlt-vk` stays the port where the numbers are examined against CUDA stage by stage; `vdvlt/src/engine` is the copy that ships. A fix in one is carried to the other by hand. Three pieces that only the port's own comparisons used were left out of the copy (the camera head, the per-photo descriptors, the frame-file reader outside tests).
+- The engine inside is slower than CUDA where the loop dominates: 23 s against 5.5 s for the loop on 56 photos. It takes about half the memory (4.9 GiB against 9.4 GB there), opens any file name, and repeats itself byte for byte, none of which the CUDA engine does.
+
+**What was checked.** On one machine (RTX 4060 Ti, Windows 10): every kernel against the CPU, with and without tensor cores; the photo reader against dvlt.cu's own (a mean of 0.06 of one grey level apart); the result against the CUDA engine's from 17 rendered viewpoints (table in `docs/BACKEND.md`); memory at the plan's limits; a folder and file names with accents; the automatic choice and the move away from a CUDA engine that cannot run. Not checked: any other card, DirectX 12, Linux beyond a type-check, macOS at all.
+
+**What this replaces.** In section 1 of the decision, "found beside `vdvlt` or fetched on first run": no engine is fetched, only the weights. In the revision of 2026-12-08, `dvlt-vk` is still the faithful port and not a brick, but it is no longer a backend that `vdvlt` starts: its kernels are what `vdvlt` runs.
+
+**Next, and open.**
+
+- ADR-0002, built later the same day (see `docs/ADR-0002-cuda-inside.md` for what was built and measured, and the three questions it leaves with the maintainer); as it stood when this revision was written: the CUDA engine inside the executable as well. Its kernels compiled once into a fatbin, embedded, and loaded through the NVIDIA driver's own library, with no cuBLASLt, as one sibling tool already does for its model. Then `engine/` and the 490 MB library beside it are not needed, and `auto` chooses between two engines that are both inside. With CUDA as the priority this is what makes the priority engine part of the one package, and brings it to Linux.
+- The order of the two engines, settled the same day once the measured trade-off had been put to the maintainer: "CUDA is priority, vulkan is backup when NVIDIA chip absent across machines". The CUDA engine is quicker on large sets and takes twice the memory; on the one 56-photo run timed, with a third of the card held by other programs, its wall clock was the longer of the two. That is a reason to watch free memory in the plan, not to change the order.
+- Where "the same" ends and "different" begins between engines (the bar in `parity`) is still not set.
+
+**Later the same day: both engines are inside.** ADR-0002 was built. The CUDA engine is now part of the executable: kernels in `kernels/engine.cu`, compiled once into a fatbin that is tracked and embedded, loaded through the NVIDIA driver's own library, with no cuBLASLt and no CUTLASS. `auto` chooses between two engines that are both always there; `engine/`, the search for a `dvlt` binary and the 490 MB library are gone from the default path, and a separate engine runs only when `--engine` names it. Where this revision says "the CUDA engine" above, it means that separate binary. Measured on the same machine: the loop on 56 photos takes 6.2 s through CUDA inside, against 23 s through wgpu and 4.6 s for the separate binary, in 4.0 GiB of video memory against 5.0 and 8.2.

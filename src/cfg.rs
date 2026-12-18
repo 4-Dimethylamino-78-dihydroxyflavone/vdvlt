@@ -17,12 +17,15 @@ conf = 0.5
 # Transformer iterations. Trained range is 8-16; above 16 poses get worse.
 loop_steps = 16
 
-# Outputs: ply,glb,las,xyz,pcd,npz,colmap,transforms or all. xyz is slow.
-formats = ply,glb,las
+# Outputs: ply,glb,las,xyz,pcd,npz,colmap,transforms or all. The default is
+# what the tools around vdvlt read; xyz, pcd and npz are large and optional.
+formats = ply,glb,las,colmap,transforms
 
-# Optional preparation steps (need vsky / vppisp beside vdvlt or on PATH).
-sky = off
-ppisp = off
+# Preparation steps: on, off or auto. auto uses vsky / vppisp when they are
+# beside vdvlt or on PATH, and leaves the colour step (a second engine pass)
+# out when every photo was shot at one exposure. on fails if the tool is missing.
+sky = auto
+ppisp = auto
 keep_prep = off
 
 # More frames than one pass can hold: vfold picks this many views that cover
@@ -36,11 +39,19 @@ preset.formats = all
 preset.sky = on
 preset.ppisp = on
 
-# Which engine runs the model: auto, cuda or vulkan. auto uses the CUDA engine
-# on an NVIDIA card and dvlt-vk (Vulkan, DirectX 12, Metal) on anything else.
+# Which engine runs the model: auto, cuda or builtin. Both are inside vdvlt:
+# cuda for NVIDIA cards (RTX 30 series and later), builtin for any card
+# (Vulkan, DirectX 12 or Metal). auto looks at the machine: cuda first,
+# wherever it finds a card it can use; builtin as the backup everywhere else.
 backend = auto
 
+# Both engines use a card's tensor cores where they are offered. off makes
+# them use plain arithmetic, several times slower: for a driver whose tensor
+# cores give wrong results (vdvlt --check tells).
+tensor_cores = on
+
 # Tool locations. Leave commented to let vdvlt look beside itself and on PATH.
+# engine names a separate dvlt engine to run instead of the ones inside.
 # engine  = C:\\path\\to\\dvlt.exe
 # weights = C:\\path\\to\\model\\weights.dvlt
 # vsky    = C:\\path\\to\\vsky.exe
@@ -101,11 +112,16 @@ pub struct Settings {
     pub formats: Option<String>,
     pub sky: bool,
     pub ppisp: bool,
+    /// The step was not asked for by name: it runs where it can and is worth it.
+    pub sky_auto: bool,
+    pub ppisp_auto: bool,
     pub keep_prep: bool,
     pub preset: bool,
     pub engine: Option<String>,
     /// None: decided by the machine (tools::pick).
     pub backend: Option<Backend>,
+    /// The engine inside vdvlt may use tensor cores.
+    pub tensor_cores: bool,
     pub weights: Option<String>,
     pub fold: usize,
     pub vsky: Option<String>,
@@ -139,17 +155,29 @@ pub fn merge(cli: &Cli, file: &File, env: &dyn Fn(&str) -> Option<String>) -> Re
     let conf = pick(cli.conf.clone(), "conf", Some("0.5")).unwrap();
     let k = pick(cli.k.clone(), "loop_steps", Some("16")).unwrap();
     let keep = if cli.keep_prep { Some("on".to_string()) } else { None };
+    // on, off or auto: (does it run, was that left to vdvlt).
+    let step = |typed: Option<bool>, key: &str| -> Result<(bool, bool), String> {
+        let v = pick(onoff(typed), key, Some("auto")).unwrap();
+        if v.trim().eq_ignore_ascii_case("auto") {
+            return Ok((true, true));
+        }
+        truthy(&v).map(|on| (on, false)).map_err(|e| format!("{key}: {e} (or auto)"))
+    };
+    let ((sky, sky_auto), (ppisp, ppisp_auto)) = (step(cli.sky, "sky")?, step(cli.ppisp, "ppisp")?);
     Ok(Settings {
         k: check_k(&k)?,
         conf: check_conf(&conf)?,
         formats: pick(cli.formats.clone(), "formats", None).filter(|f| !f.is_empty()),
-        sky: truthy(&pick(onoff(cli.sky), "sky", Some("off")).unwrap()).map_err(|e| format!("sky: {e}"))?,
-        ppisp: truthy(&pick(onoff(cli.ppisp), "ppisp", Some("off")).unwrap()).map_err(|e| format!("ppisp: {e}"))?,
+        sky,
+        ppisp,
+        sky_auto,
+        ppisp_auto,
         keep_prep: truthy(&keep.or_else(|| file.get("keep_prep").cloned()).unwrap_or_default())
             .map_err(|e| format!("keep_prep: {e}"))?,
         preset: cli.preset,
         engine: tool(&cli.engine, "VDVLT_ENGINE", "engine"),
         backend: check_backend(&cli.backend.clone().or_else(|| file.get("backend").cloned()).unwrap_or_default())?,
+        tensor_cores: !cli.no_tensor_cores && truthy(file.get("tensor_cores").map(String::as_str).unwrap_or("on")).map_err(|e| format!("tensor_cores: {e}"))?,
         weights: tool(&cli.weights, "VDVLT_WEIGHTS", "weights"),
         fold: check_fold(&pick(cli.fold.clone(), "fold", Some("64")).unwrap())?,
         vsky: tool(&None, "VSKY", "vsky"),
@@ -158,12 +186,13 @@ pub fn merge(cli: &Cli, file: &File, env: &dyn Fn(&str) -> Option<String>) -> Re
     })
 }
 
-/// 1-64, no leading zero: far past the trained 8-16 is wasted compute.
+/// 2-64, no leading zero: far past the trained 8-16 is wasted compute, and a
+/// single step divides by zero in the model's own schedule.
 fn check_k(k: &str) -> Result<u32, String> {
     let ok = !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()) && !k.starts_with('0');
     match k.parse::<u32>() {
-        Ok(n) if ok && (1..=64).contains(&n) => Ok(n),
-        _ => Err(format!("loop_steps / -k must be a whole number 1-64, got: \"{k}\"")),
+        Ok(n) if ok && (2..=64).contains(&n) => Ok(n),
+        _ => Err(format!("loop_steps / -k must be a whole number 2-64, got: \"{k}\"")),
     }
 }
 
@@ -171,8 +200,9 @@ fn check_backend(v: &str) -> Result<Option<Backend>, String> {
     match v.to_ascii_lowercase().as_str() {
         "" | "auto" => Ok(None),
         "cuda" => Ok(Some(Backend::Cuda)),
-        "vulkan" | "vk" => Ok(Some(Backend::Vulkan)),
-        _ => Err(format!("backend / --backend must be auto, cuda or vulkan, got: \"{v}\"")),
+        // vulkan: what this engine was called while it was a separate program.
+        "builtin" | "built-in" | "vulkan" | "vk" => Ok(Some(Backend::Builtin)),
+        _ => Err(format!("backend / --backend must be auto, builtin or cuda, got: \"{v}\"")),
     }
 }
 
@@ -207,9 +237,10 @@ mod tests {
     fn typed_beats_preset_beats_file_beats_builtin() {
         let file = parse("conf = 0.4\nformats = glb\npreset.conf = 0.2\n");
         let s = merge(&cli("scene"), &file, &none).unwrap();
-        assert_eq!((s.conf.as_str(), s.k, s.formats.as_deref(), s.sky), ("0.4", 16, Some("glb"), false));
+        assert_eq!((s.conf.as_str(), s.k, s.formats.as_deref(), s.sky, s.sky_auto), ("0.4", 16, Some("glb"), true, true));
         let s = merge(&cli("scene -d"), &file, &none).unwrap();
         assert_eq!((s.conf.as_str(), s.formats.as_deref(), s.sky, s.ppisp), ("0.2", Some("all"), true, true));
+        assert!(!s.sky_auto && !s.ppisp_auto, "the preset asks for both by name");
         let s = merge(&cli("scene -d -c 0.3 --no-sky"), &file, &none).unwrap();
         assert_eq!((s.conf.as_str(), s.sky, s.ppisp), ("0.3", false, true));
     }
@@ -217,14 +248,18 @@ mod tests {
     #[test]
     fn the_template_parses_to_the_builtin_defaults() {
         let s = merge(&cli("scene"), &parse(TEMPLATE), &none).unwrap();
-        assert_eq!((s.conf.as_str(), s.k, s.formats.as_deref(), s.sky, s.ppisp), ("0.5", 16, Some("ply,glb,las"), false, false));
+        assert_eq!((s.conf.as_str(), s.k, s.formats.as_deref(), s.sky, s.ppisp), ("0.5", 16, Some(crate::post::DEFAULT_FORMATS), true, true));
+        assert!(s.sky_auto && s.ppisp_auto, "out of the box both steps are left to vdvlt");
+        let s = merge(&cli("scene --no-sky"), &parse("ppisp = on\n"), &none).unwrap();
+        assert_eq!((s.sky, s.sky_auto, s.ppisp, s.ppisp_auto), (false, false, true, false));
+        assert!(merge(&cli("scene"), &parse("sky = maybe\n"), &none).is_err());
         assert!(s.engine.is_none() && s.backend.is_none());
         assert_eq!(s.fold, 64);
     }
 
     #[test]
     fn numbers_are_validated_here_not_by_the_engine() {
-        for bad in ["scene -k 0", "scene -k 65", "scene -k 017", "scene -c 1.5", "scene -c x", "scene --fold 1", "scene --fold +5", "scene --fold many"] {
+        for bad in ["scene -k 0", "scene -k 1", "scene -k 65", "scene -k 017", "scene -c 1.5", "scene -c x", "scene --fold 1", "scene --fold +5", "scene --fold many"] {
             assert!(merge(&cli(bad), &File::new(), &none).is_err(), "{bad}");
         }
         assert!(merge(&cli("scene -k 64 -c 1.0"), &File::new(), &none).is_ok());
@@ -239,8 +274,12 @@ mod tests {
         let s = merge(&cli("scene --engine typed"), &file, &env).unwrap();
         assert_eq!(s.engine.as_deref(), Some("typed"));
         // The backend: typed, then the file, then the machine decides.
-        let file = parse("backend = vulkan\n");
-        assert_eq!(merge(&cli("scene"), &file, &none).unwrap().backend, Some(Backend::Vulkan));
+        let file = parse("backend = vulkan\ntensor_cores = off\n");
+        let s = merge(&cli("scene"), &file, &none).unwrap();
+        assert_eq!((s.backend, s.tensor_cores), (Some(Backend::Builtin), false));
+        assert_eq!(merge(&cli("scene --backend builtin"), &File::new(), &none).unwrap().backend, Some(Backend::Builtin));
+        let s = merge(&cli("scene --no-tensor-cores"), &File::new(), &none).unwrap();
+        assert!(!s.tensor_cores && merge(&cli("scene"), &File::new(), &none).unwrap().tensor_cores);
         assert_eq!(merge(&cli("scene --backend cuda"), &file, &none).unwrap().backend, Some(Backend::Cuda));
         assert_eq!(merge(&cli("scene --backend auto"), &file, &none).unwrap().backend, None);
         assert!(merge(&cli("scene --backend metal"), &File::new(), &none).is_err());

@@ -80,6 +80,39 @@ pub fn info(path: &Path) -> Result<Info, String> {
     Ok(Info { w, h, orientation: orient, orient_at })
 }
 
+/// The exposure a JPEG's EXIF records, in stops: log2(time x ISO / aperture^2).
+/// Two photos with the same number were exposed alike. None when the file
+/// does not say (a PNG, a JPEG whose EXIF was stripped).
+pub fn exposure(path: &Path) -> Option<f32> {
+    let mut f = File::open(path).ok()?;
+    // EXIF sits at the front of the file, before any thumbnail's worth of pixels.
+    let mut head = vec![0u8; 1 << 17];
+    let n = read_up_to(&mut f, &mut head);
+    let head = &head[..n];
+    let at = head.windows(6).position(|w| w == b"Exif\0\0")?;
+    let t = &head[at + 6..];
+    let le = match t.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16at = |o: usize| t.get(o..o.checked_add(2)?).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
+    let u32at = |o: usize| t.get(o..o.checked_add(4)?).map(|b| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) });
+    // The entry of `tag` in the directory at `ifd`.
+    let entry = |ifd: usize, tag: u16| (0..u16at(ifd)? as usize).map(|i| ifd + 2 + i * 12).find(|e| u16at(*e) == Some(tag));
+    let ratio = |e: usize| {
+        let o = u32at(e + 8)? as usize;
+        Some(u32at(o)? as f32 / u32at(o + 4)? as f32)
+    };
+    let sub = u32at(entry(u32at(4)? as usize, 0x8769)? + 8)? as usize;
+    let (time, stop) = (ratio(entry(sub, 0x829A)?)?, ratio(entry(sub, 0x829D)?)?);
+    let iso = entry(sub, 0x8827)?;
+    // The sensitivity is a short or a long, by the writer's taste.
+    let iso = if u16at(iso + 2)? == 4 { u32at(iso + 8)? as f32 } else { u16at(iso + 8)? as f32 };
+    let ev = (time * iso / (stop * stop)).log2();
+    ev.is_finite().then_some(ev)
+}
+
 fn read_up_to(f: &mut File, buf: &mut [u8]) -> usize {
     let mut n = 0;
     while n < buf.len() {
