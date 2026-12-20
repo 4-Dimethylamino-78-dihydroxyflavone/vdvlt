@@ -1,0 +1,5 @@
+# The C runtime goes inside the executable: a clean Windows has no
+# VCRUNTIME140.dll, and vdvlt is meant to be copied alone to one. A RUSTFLAGS
+# environment variable replaces this line, so it has to carry the flag too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

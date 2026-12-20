@@ -15,6 +15,7 @@ mod args;
 mod cfg;
 mod engine;
 mod export;
+mod fetch;
 mod frames;
 mod fsx;
 mod img;
@@ -27,6 +28,7 @@ mod post;
 mod run;
 mod scan;
 mod sha256;
+mod siblings;
 mod stage;
 mod tools;
 mod weights;
@@ -82,6 +84,11 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     if cli.yes {
         *wait = false;
     }
+    if cli.no_fetch {
+        fetch::turn_off();
+        // The siblings a run starts may download too.
+        std::env::set_var("V_NO_FETCH", "1");
+    }
     if cli.help {
         print!("{}", args::USAGE);
         return Ok(());
@@ -105,7 +112,7 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         return engine::main(&["--check".to_string()]);
     }
     if let Some(src) = &cli.convert {
-        println!("{}", weights::convert_local(&scan::absolute(src)?, &exe_dir)?.display());
+        println!("{}", weights::convert_local(&scan::absolute(src)?)?.display());
         return Ok(());
     }
     let have_input = cli.input.is_some() || !cli.images.is_empty();
@@ -126,16 +133,27 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     let want = post::parse_formats(s.formats.as_deref().unwrap_or(post::DEFAULT_FORMATS))?;
 
     if cli.fetch && !have_input && cli.post.is_none() {
-        // Only the weights were asked for.
+        // Everything a run can come to need, unless the settings leave it out,
+        // in this folder when it can be written to: also what this machine has
+        // elsewhere, so that the folder can be copied to one with no network.
         let mut t = tools::locate(&s, &exe_dir)?;
         t.choose(s.backend.unwrap_or_default());
-        let path = match t.weights {
-            Some(p) => {
-                say!("the weights are already here: {}", p.display());
-                p
+        let path = weights::gather(t.weights.as_deref())?;
+        say!("weights: {}", path.display());
+        if cfg!(windows) {
+            for (name, on, here) in [("vsky", s.sky, t.vsky), ("vppisp", s.ppisp, t.vppisp), ("vfold", true, t.vfold)] {
+                if on {
+                    say!("{name}: {}", siblings::gather(name, here)?.display());
+                }
             }
-            None => weights::fetch(&exe_dir)?,
-        };
+        } else {
+            say!("the sibling tools are fetched on Windows only");
+        }
+        if path.starts_with(&exe_dir) {
+            say!("this folder can be copied as it is to a machine with no network");
+        } else {
+            say!("this folder cannot be written to, so all of it is in the user's cache and not in the folder");
+        }
         println!("{}", path.display());
         return Ok(());
     }
@@ -258,32 +276,38 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         }
     }
 
-    if t.weights.is_none() {
-        // First run on this machine. Asked for, or offered to a person; never silently.
-        let mut go = cli.fetch;
-        if !go && interactive {
-            say!("the model weights are not on this machine yet ({})", weights::ABOUT);
-            eprint!("[vdvlt] Enter to download them now, q then Enter to skip: ");
-            let _ = std::io::stderr().flush();
-            let mut line = String::new();
-            let _ = std::io::stdin().lock().read_line(&mut line);
-            go = !line.trim().eq_ignore_ascii_case("q");
-        }
-        if go {
-            t.weights = Some(weights::fetch(&exe_dir)?);
-        }
-    }
-    // A step left to vdvlt runs when its tool is here.
-    let mut absent = Vec::new();
-    if s.sky_auto && t.vsky.is_none() {
-        s.sky = false;
-        absent.push("vsky (sky removal)");
-    }
-    if s.ppisp_auto && t.vppisp.is_none() {
-        s.ppisp = false;
-        absent.push("vppisp (even exposure and colour)");
-    }
     let fold = matches!(route, Route::Fold { .. });
+    // What this run needs and this machine does not have yet is downloaded
+    // now, and said so; a plan only says it. Not for a run that cannot go
+    // ahead anyway: what stops it is told below.
+    let stuck = matches!(route, Route::Refuse(_)) || matches!(t.card, Some(Err(_)));
+    if !stuck {
+        // With downloading turned off they are named after the plan, with all else that is missing.
+        if t.weights.is_none() && fetch::allowed() {
+            if !cli.plan {
+                t.weights = Some(weights::fetch(cli.fetch || cli.yes)?);
+            } else {
+                say!("a run would first download the model weights ({})", weights::ABOUT);
+                t.pending.push("weights");
+            }
+        }
+        if fold {
+            tools::bring("vfold", &mut t.vfold, &mut t.pending, true, cli.plan)?;
+        }
+        if s.sky {
+            s.sky = tools::bring("vsky", &mut t.vsky, &mut t.pending, !s.sky_auto, cli.plan)?;
+        }
+        // Photos shot at one exposure leave vppisp nothing to do: not worth a download.
+        if s.ppisp {
+            s.ppisp = !(s.ppisp_auto && t.vppisp.is_none() && one_exposure(&all)) && tools::bring("vppisp", &mut t.vppisp, &mut t.pending, !s.ppisp_auto, cli.plan)?;
+        }
+    } else {
+        s.sky &= !s.sky_auto || t.vsky.is_some();
+        s.ppisp &= !s.ppisp_auto || t.vppisp.is_some();
+    }
+    // One that nobody asked for and that crashes as it starts is done without.
+    s.sky &= !s.sky_auto || tools::fit("vsky", &t.vsky);
+    s.ppisp &= !s.ppisp_auto || tools::fit("vppisp", &t.vppisp);
     let why_stage = stage::why_stage(&all, s.sky || s.ppisp, narrow);
     // vfold reads a folder. A plain folder is handed over as it is; a list,
     // loose files or odd names go through numbered links.
@@ -303,7 +327,7 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         Input::Dir(p) | Input::List(p) => p.display().to_string(),
         Input::Files(v) => format!("{} ...", v[0].display()),
     };
-    let show = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "not found".into());
+    let show = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "not here yet".into());
     let formats = s.formats.as_deref().unwrap_or(post::DEFAULT_FORMATS);
     say!("input    {shown}  ({count} images, {kind})");
     if let Some(why) = &why_stage {
@@ -324,9 +348,6 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         if s.ppisp { "on" } else { "off" },
         if s.preset { "  (-d preset)" } else { "" }
     );
-    if !absent.is_empty() {
-        say!("         not found, so left out: {} (beside vdvlt or on PATH, they run by default)", absent.join(", "));
-    }
     say!(
         "gpu      {vram} MiB{vram_note}: 504 px to {} frames, 448 to {}, 392 to {}, 336 to {}",
         limits.n504, limits.n448, limits.n392, limits.nmax
@@ -352,6 +373,10 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     for (on, name, path) in [(fold, "vfold   ", &t.vfold), (s.sky, "vsky    ", &t.vsky), (s.ppisp, "vppisp  ", &t.vppisp)] {
         if on {
             say!("{name} {}", show(path));
+            let fetched = t.pending.contains(&name.trim_end()).then(|| siblings::would(name.trim_end()).ok()).flatten().map(|w| w.0);
+            if path.as_ref().or(fetched.as_ref()).is_some_and(|p| siblings::on_cpu(p)) {
+                say!("         {}", siblings::ON_CPU);
+            }
         }
     }
     say!("config   {}", cfg_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none (built-in defaults; vdvlt --init writes one)".into()));
@@ -570,40 +595,62 @@ fn pipeline(j: &Job, r: &mut run::Runner) -> Result<(), String> {
         say!("every photo was shot at one exposure: the colour step is left out (--ppisp runs it anyway)");
     }
     let mut color = used;
+    let mut sky = s.sky;
+    let mut evened_out = false;
+    // A step nobody asked for by name costs itself when it fails, not the run.
+    let done = |r: &mut run::Runner, auto: bool, name: &str, left: &str, got: Result<PathBuf, String>| match got {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if auto => {
+            say!("{name} did not do it ({e}): {left}");
+            r.note(&format!("{name} failed: {left}"));
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    };
     if ppisp {
         let mut pass1 = list.clone();
-        if s.sky {
+        if sky {
             let a = [os(&list), os("--masks"), os(work.join("masks")), os("--key"), os(work.join("keyed_raw"))];
-            r.stage("sky keying for the first pass (vsky)", t.vsky.as_deref().unwrap(), &a, None)?;
-            pass1 = brick_frames(&work.join("keyed_raw"), "vsky", n, narrow)?;
+            let got = r.stage("sky keying for the first pass (vsky)", t.vsky.as_deref().unwrap(), &a, None).and_then(|_| brick_frames(&work.join("keyed_raw"), "vsky", n, narrow));
+            match done(r, s.sky_auto, "vsky", "the sky stays in", got)? {
+                Some(keyed) => pass1 = keyed,
+                None => sky = false,
+            }
         }
         // The first pass only supplies correspondences, and vppisp
         // z-buffers this cloud: conf 0.1 keeps occluders whole.
         engine(j, r, "first pass for photometric calibration", &work.join("pass1"), "0.1", &mut size, &pass1)?;
         let a = [os(&list), os("--recon"), os(work.join("pass1")), os("--size"), os(size.to_string()), os("--out"), os(work.join("ppisp"))];
-        r.stage("photometric compensation (vppisp)", t.vppisp.as_deref().unwrap(), &a, None)?;
-        imgs = brick_frames(&work.join("ppisp"), "vppisp", n, narrow)?;
-        color = frames::from_list(&imgs)?;
+        let got = r.stage("photometric compensation (vppisp)", t.vppisp.as_deref().unwrap(), &a, None).and_then(|_| brick_frames(&work.join("ppisp"), "vppisp", n, narrow));
+        if let Some(evened) = done(r, s.ppisp_auto, "vppisp", "colours stay as shot", got)? {
+            imgs = evened;
+            color = frames::from_list(&imgs)?;
+            evened_out = true;
+        }
     }
-    if s.sky {
+    if sky {
         let a = [os(&imgs), os("--masks"), os(work.join("masks")), os("--key"), os(work.join("keyed"))];
-        r.stage("sky keying (vsky)", t.vsky.as_deref().unwrap(), &a, None)?;
-        imgs = brick_frames(&work.join("keyed"), "vsky", n, narrow)?;
+        let got = r.stage("sky keying (vsky)", t.vsky.as_deref().unwrap(), &a, None).and_then(|_| brick_frames(&work.join("keyed"), "vsky", n, narrow));
+        match done(r, s.sky_auto, "vsky", "the sky stays in", got)? {
+            Some(keyed) => imgs = keyed,
+            None => sky = false,
+        }
     }
     let into = if j.stand_in { work.join("out") } else { out.to_path_buf() };
     engine(j, r, "reconstruction", &into, &s.conf, &mut size, &imgs)?;
     if j.stand_in {
         fsx::move_into(&into, out)?;
     }
-    if s.sky {
-        r.stage("sky strip (vsky)", t.vsky.as_deref().unwrap(), &[os("--strip"), os(out)], None)?;
+    if sky {
+        let got = r.stage("sky strip (vsky)", t.vsky.as_deref().unwrap(), &[os("--strip"), os(out)], None).map(|_| out.to_path_buf());
+        done(r, s.sky_auto, "vsky", "the painted-out sky stays in the cloud as black points", got)?;
     }
     post::run(&post::Job { out, images: Some(&color), formats: s.formats.as_deref() })?;
 
     // The working folder is scaffolding. ppisp.json (every fitted parameter,
     // a few KB) is the run's record.
     let fitted = work.join("ppisp").join("ppisp.json");
-    if fitted.is_file() {
+    if evened_out && fitted.is_file() {
         let _ = std::fs::copy(&fitted, out.join("ppisp.json"));
     } else {
         // A run without colour correction into a folder that had one: the old

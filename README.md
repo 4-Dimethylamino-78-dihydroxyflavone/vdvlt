@@ -1,6 +1,6 @@
 # vdvlt
 
-Photos in, point cloud and camera poses out. `vdvlt` is NVIDIA's [DVLT](https://research.nvidia.com/labs/dvl/projects/dvlt/) as one executable that stands on its own: the model, both of its GPU engines, the pipeline around them and every export are inside it. There is no second program to download and nothing to install beside it.
+Photos in, point cloud and camera poses out. `vdvlt` is NVIDIA's [DVLT](https://research.nvidia.com/labs/dvl/projects/dvlt/) as one executable that stands on its own: the model, both of its GPU engines, the pipeline around them and every export are inside it. There is nothing to install beside it: the weights, and the sibling tools a run uses, are downloaded once by the executable itself.
 
 ```
 vdvlt C:\Photos\scene                 ->  C:\Photos\scene_out_dvlt
@@ -23,15 +23,15 @@ Version 0.1 was a driver: it started a separate CUDA engine, which was a 329 MB 
 | The CUDA toolkit, cuBLAS (`cublasLt64_12.dll`, 490 MB), CUTLASS | None of them. Its CUDA kernels are its own, compiled ahead and carried inside, and handed to the CUDA library that is already part of the NVIDIA graphics driver. |
 | An NVIDIA card | Any card with Vulkan, DirectX 12 or Metal runs the second engine. |
 | Python, PyTorch, a virtual environment | None. Reading the photos, the model and every export are in the one file. |
-| The sibling tools (vsky, vppisp, vfold) | Optional. They are used when they are found; without them the run is the model alone. |
+| The sibling tools (vsky, vppisp, vfold) | Optional. They are used where they are found, and on Windows downloaded when they are not; without them the run is the model alone. |
 | A CUDA compiler to build it | Rust only. The compiled kernels are in the repository. |
 
 What it does need:
 
 - **A graphics driver**, the one the card already has.
-- **The model weights, once.** They are NVIDIA's, under NVIDIA's licence for non-commercial research and evaluation, so they are not inside the executable and not in this repository. `vdvlt --fetch` downloads and prepares them (468 MB, 253 MB kept; it uses `curl`, which Windows 10 and later, macOS and most Linux systems have).
+- **The model weights, once.** They are NVIDIA's, under NVIDIA's licence for non-commercial research and evaluation, so they are not inside the executable and not in this repository. The first run downloads and prepares them (468 MB, 253 MB kept), or `vdvlt --fetch` does; it uses `curl`, which Windows 10 and later, macOS and most Linux systems have.
 
-So one file, with its weights beside it, can be carried from computer to computer. It looks at the machine before every run and takes the engine that machine can use.
+So one file can be carried from computer to computer, and with the folder `vdvlt --fetch` fills around it, to computers with no network too. It looks at the machine before every run and takes the engine that machine can use.
 
 `vdvlt` does not depend on [dvlt.cu-windows](https://github.com/4-Dimethylamino-78-dihydroxyflavone/dvlt.cu-windows) any more. That repository is still the CUDA C++ engine in its own right, and can still be plugged in by name (`--engine`, below). The model code here began as a port of [dvlt.cu](https://github.com/yassa9/dvlt.cu), and NOTICE says what came from where.
 
@@ -42,14 +42,15 @@ How far "on its own" has been shown: both engines have run on one Windows machin
 Version 0.2, which this page describes, is in the source and is not a release yet. The download on the releases page is still 0.1.0, the older arrangement that needs the separate engine. Until 0.2 is released, build it:
 
 1. `cargo build --release` in a checkout of this repository. Rust is all it takes. Put `target/release/vdvlt` in a folder of its own.
-2. Run `vdvlt --fetch` there once, to get the model weights.
+2. Run it. What it needs and does not find, the model weights first of all, it downloads once. `vdvlt --fetch` gathers everything in its folder at once, for a computer that will be offline later or for copying the folder to one.
 3. On a machine that is new to it, run `vdvlt --check` once. It tests the card and its driver against the same arithmetic on the CPU, on each engine that has a card.
 
 The folder can hold more, and everything in it is found without being told:
 
 ```
 vdvlt            the executable
-model/           weights.dvlt and NVIDIA's licence, written by --fetch
+model/           weights.dvlt and NVIDIA's licence, written by the first run or --fetch
+runtime/         sibling tools that were downloaded
 vsky  vppisp  vfold      sibling tools, each optional
 ```
 
@@ -57,7 +58,7 @@ vsky  vppisp  vfold      sibling tools, each optional
 
 1. Counts the frames and asks the card how much memory is free.
 2. Picks a route: one pass at 504 / 448 / 392 / 336 px. When the set is too big for one pass, `vfold` picks the views that cover it best (64 by default, `--fold N`) and those are reconstructed.
-3. Uses its siblings where they are found and the photos call for them: `vsky` keeps the sky out of the cloud, `vppisp` evens out exposure and colour across the photos (a second engine pass, so it is left out when EXIF says every photo was shot at one exposure). `--no-sky` and `--no-ppisp` leave them out; `--sky` and `--ppisp` insist, and fail before running if the tool is missing.
+3. Uses its siblings where the photos call for them: `vsky` keeps the sky out of the cloud, `vppisp` evens out exposure and colour across the photos (a second engine pass, so it is left out when EXIF says every photo was shot at one exposure). `--no-sky` and `--no-ppisp` leave them out; `--sky` and `--ppisp` insist, and fail before running if the tool is missing and cannot be downloaded. One that was not asked for by name and fails on the way costs its own step and a line saying so, not the run.
 4. Opens the graphics card, checks that everything else it needs is present and starts, and names anything that does not, before running.
 5. Runs each stage as its own process, printing every command and writing it to `run.txt` in the output folder with its exit code and time. The model stage is `vdvlt` itself, started again as `vdvlt engine ...`, so a fault on the card ends that stage and not the run, and the card is free again for the next tool.
 6. Finds which way is up and writes the exports itself: `ply`, `glb`, `las`, `xyz`, `pcd`, `npz`, `colmap`, `transforms`.
@@ -104,7 +105,7 @@ CUDA inside is nearly four times as quick as the backup in the loop on a large s
 
 ## Where it looks for things
 
-For the weights, vsky, vppisp and vfold, in this order: a path you gave (flag, environment variable, or `vdvlt.cfg`), beside `vdvlt`, a sibling source checkout, then `PATH`. A path you gave that does not exist is an error; it is never quietly replaced. A separate engine is never looked for: it runs only when you name it.
+For the weights, vsky, vppisp and vfold, in this order: a path you gave (flag, environment variable, or `vdvlt.cfg`), beside `vdvlt`, a sibling source checkout, then `PATH`, then `runtime/` beside `vdvlt` and `~/.cache/v-tools`, where downloaded tools are kept. A path you gave that does not exist is an error; it is never quietly replaced. A separate engine is never looked for: it runs only when you name it.
 
 | Thing | Flag | Environment |
 |---|---|---|
@@ -112,20 +113,38 @@ For the weights, vsky, vppisp and vfold, in this order: a path you gave (flag, e
 | vsky, vppisp, vfold | | `VSKY`, `VPPISP`, `VFOLD` |
 | a separate `dvlt` engine, to run instead of the two inside | `--engine` | `VDVLT_ENGINE` |
 
+## Downloads
+
+What a run needs and cannot find is downloaded before it starts:
+
+| what | when | size |
+|---|---|---|
+| the model weights | any run | 468 MB |
+| vsky, with its network | unless `--no-sky` | 91 MB |
+| vppisp | when the photos were not all shot at one exposure, or `--ppisp` | 3 MB |
+| vfold, with its network | when the set is too big for one pass | 162 MB |
+
+- The sizes and SHA-256 of all of them are in the source ([src/weights.rs](src/weights.rs), [src/siblings.rs](src/siblings.rs)); a download that differs is not used. The licence each comes under is printed before it is fetched.
+- `--fetch` without an input makes the folder of the executable complete and exits. All of the table goes into `model/` and `runtime/` there (when the folder can be written to), also what this machine already has in `~/.cache`, on `PATH` or in a checkout: weights and networks are copied from there, the rest is downloaded. That folder can be copied to a computer with no network. A folder that has only done a run may not be: a run uses what it finds elsewhere on the machine and does not copy it.
+- `--no-fetch`, or `V_NO_FETCH=1`, downloads nothing. `--plan` downloads nothing and says what a run would. With both, the plan is still printed, and everything that is not here is listed after it with how to get it by hand.
+- `V_FETCH_FROM` names a folder or an address that holds the same files, under the names in the source, and is used instead of where they are published.
+- **The fetched `vsky` and `vfold` (0.1.0) work on the CPU** unless the machine has the CUDA 12 toolkit and cuDNN 9 on `PATH`: their zips do not carry those libraries. They say that CUDA is unavailable and go on, with the same result; the plan says so too. Timed on 60 photos of 1024x678, on a 12-thread machine that had other work: `vsky` 0.67 s a photo, `vfold` 0.48 s a photo. `vppisp`, and the engines inside `vdvlt`, use the card through its graphics driver.
+- The sibling tools are fetched on Windows only. They go into `runtime/` beside `vdvlt`, or into `~/.cache/v-tools/` when that folder cannot be written. One that a run can do without and that cannot be had costs a line saying so; `vfold`, for a set too big for one pass, is an error.
+
 ## The model weights
 
 The model needs `weights.dvlt`, made from NVIDIA's published checkpoint. `vdvlt` gets and makes it itself:
 
 ```
-vdvlt --fetch                      download the checkpoint, check it, make weights.dvlt
+vdvlt --fetch                      put weights.dvlt beside vdvlt: copied if this machine has it, else made from the checkpoint; then the sibling tools
 vdvlt --convert model.safetensors  make weights.dvlt from a checkpoint already on disk
 ```
 
-- On a first run without weights, `vdvlt` offers the download before it starts (Enter to accept). With `--yes` it never downloads unless `--fetch` is also given.
+- On a first run without weights, `vdvlt` asks whoever is at the keyboard before it downloads them. With `--yes` or `--fetch`, or with nobody there, it says what it fetches and goes ahead.
 - The download is 468 MB from `huggingface.co/nvidia/dvlt` and needs `curl` (part of Windows 10 and later, macOS and most Linux systems). It resumes if cut off. The file's SHA-256 is checked against the value this version was written for; anything else is refused and removed.
-- The weights and NVIDIA's `LICENSE.txt` go into `model/` beside `vdvlt`, or into `~/.cache/vdvlt/` when that folder cannot be written. The checkpoint is deleted after conversion; `weights.dvlt` is 253 MB.
+- The weights and NVIDIA's licence (`DVLT-LICENSE.txt`) go into `model/` beside `vdvlt`, or into `~/.cache/vdvlt/` when that folder cannot be written. The checkpoint is deleted after conversion; `weights.dvlt` is 253 MB.
 - Weights are looked for in this order: `--weights`, `model/` beside `vdvlt`, the user cache, and, when `--engine` names a separate engine, `model/` beside that. Every engine reads the same file.
-- `VDVLT_FETCH_URL` replaces the download address (a mirror, or a `file://` folder).
+- `VDVLT_FETCH_URL` replaces the address of the checkpoint and its licence (a mirror, or a `file://` folder, with the files named as NVIDIA names them). `V_FETCH_FROM`, when set, comes before it.
 
 The weights are NVIDIA's, under a licence for non-commercial research and evaluation only.
 
@@ -134,7 +153,7 @@ The weights are NVIDIA's, under a licence for non-commercial research and evalua
 - stdout: the output folder, one line, on success. Nothing else.
 - stderr: everything else, prefixed `[vdvlt]`.
 - exit code: 0 on success, 1 on any failure.
-- One executable. At run time it needs a graphics driver and nothing else; `curl` is used once, for `--fetch`.
+- One executable. At run time it needs a graphics driver and nothing else; `curl`, and on Windows `tar`, are used once, for the [downloads](#downloads).
 
 ## What it copes with
 
@@ -175,4 +194,4 @@ cargo build --release
 cargo test
 ```
 
-Rust is all it takes. The CUDA kernels are already compiled (`kernels/engine.fatbin`, tracked in the repository), so no CUDA toolkit is needed to build. Only a change to `kernels/engine.cu` needs one: `kernels/build.ps1` (Windows, with MSVC) or `kernels/build.sh` (Linux) rebuilds the fatbin, and `cargo test` fails while the two disagree.
+Rust is all it takes. The CUDA kernels are already compiled (`kernels/engine.fatbin`, tracked in the repository), so no CUDA toolkit is needed to build. Only a change to `kernels/engine.cu` needs one: `kernels/build.ps1` (Windows, with MSVC) or `kernels/build.sh` (Linux) rebuilds the fatbin, and `cargo test` fails while the two disagree. `.cargo/config.toml` links the C runtime in, so the executable starts on a Windows without the Visual C++ redistributable; a `RUSTFLAGS` environment variable replaces that setting.

@@ -5,7 +5,9 @@
 //!
 //! Order for every file looked for: a path given explicitly (flag,
 //! environment, vdvlt.cfg), then beside vdvlt, then a sibling source
-//! checkout, then PATH. An explicit path that does not exist is an error,
+//! checkout, then PATH, then, for a sibling tool, where an earlier run put
+//! it; one that is in none of those is fetched from its release when a run
+//! would use it (siblings.rs). An explicit path that does not exist is an error,
 //! never silently replaced by something else. A separate engine is never
 //! looked for: it is the path given, or it is not used.
 
@@ -100,6 +102,8 @@ pub struct Tools {
     pub vsky: Option<PathBuf>,
     pub vppisp: Option<PathBuf>,
     pub vfold: Option<PathBuf>,
+    /// What a plan found absent and a run would download first.
+    pub pending: Vec<&'static str>,
 }
 
 fn exe(name: &str) -> String {
@@ -150,7 +154,7 @@ fn brick(name: &str, set: &Option<String>, roots: &[PathBuf], home: Option<&Path
         c.push(r.join(name).join(&file));
         c.push(r.join(name).join("target").join("release").join(&file));
     }
-    Ok(first_file(c).or_else(|| on_path(&file)))
+    Ok(first_file(c).or_else(|| on_path(&file)).or_else(|| crate::siblings::kept(name)))
 }
 
 /// Everything that can be found, whichever engine ends up running.
@@ -171,7 +175,7 @@ pub fn locate(s: &Settings, exe_dir: &Path) -> Result<Tools, String> {
     // Where vdvlt keeps its own (--fetch puts them there); a build run from
     // target/release finds the model/ of its checkout.
     t.weights_own = given.clone().or_else(|| {
-        first_file(crate::weights::homes(exe_dir).into_iter().chain(roots.iter().skip(1).map(|r| r.join("model"))).map(|d| d.join(crate::weights::FILE)))
+        first_file(crate::fetch::model_homes().into_iter().chain(roots.iter().skip(1).map(|r| r.join("model"))).map(|d| d.join(crate::weights::FILE)))
     });
     t.weights_engine = given.or_else(|| first_file(home.map(|h| h.join("model").join(crate::weights::FILE))));
 
@@ -260,6 +264,46 @@ fn starts(program: &Path, arg: &str, cwd: Option<&Path>, path_prefix: Option<&Pa
     }
 }
 
+/// A sibling tool that is nowhere, for a run that uses it: downloaded, or in
+/// a `plan` only named. `must`: the run cannot do without it, so that failing
+/// to get it is an error; otherwise it is said and the run goes on. Where
+/// nothing can be downloaded anyway the error is left to `missing`, which
+/// names everything that is not here together, after the plan.
+pub fn bring(name: &'static str, slot: &mut Option<PathBuf>, pending: &mut Vec<&'static str>, must: bool, plan: bool) -> Result<bool, String> {
+    if slot.is_some() {
+        return Ok(true);
+    }
+    let got = if plan {
+        crate::siblings::would(name).map(|(_, what)| {
+            say!("a run would first download {what}");
+            pending.push(name);
+        })
+    } else {
+        crate::siblings::fetch(name, false).map(|p| *slot = Some(p))
+    };
+    match got {
+        Ok(()) => Ok(true),
+        Err(_) if must && (plan || !crate::fetch::allowed()) => Ok(true),
+        Err(e) if must => Err(format!("{name} is needed and is not beside vdvlt or on PATH ({} names it); {e}", name.to_ascii_uppercase())),
+        Err(e) => {
+            say!("going on without {name}: {}", e.lines().next().unwrap_or_default());
+            Ok(false)
+        }
+    }
+}
+
+/// Drop a sibling nobody asked for by name that does not start: the run does
+/// without it. Returns whether it is still used.
+pub fn fit(name: &str, path: &Option<PathBuf>) -> bool {
+    match path.as_deref().map(|p| starts(p, "--help", None, None, true)) {
+        Some(Err(why)) => {
+            say!("going on without {name}: {} {why}", path.as_deref().unwrap_or(Path::new("")).display());
+            false
+        }
+        _ => true,
+    }
+}
+
 /// Everything this run needs and does not have, each with what to do about it.
 pub fn missing(t: &Tools, route: &Route, s: &Settings) -> Vec<String> {
     let mut m = Vec::new();
@@ -289,6 +333,8 @@ pub fn missing(t: &Tools, route: &Route, s: &Settings) -> Vec<String> {
         },
     }
     match &t.weights {
+        None if t.pending.contains(&"weights") => {}
+        None if !crate::fetch::allowed() => m.push(crate::weights::by_hand()),
         None => m.push(format!("the model weights: vdvlt --fetch downloads and prepares them ({}), or pass --weights", crate::weights::ABOUT)),
         Some(w) if t.backend == Backend::External && engine_weights_arg(w, t.home.as_deref()).is_none() => m.push(format!(
             "the weights at {} cannot be opened by the engine given with --engine (letters outside ASCII or a very long path): move them to a plain path, or leave --engine out",
@@ -297,11 +343,14 @@ pub fn missing(t: &Tools, route: &Route, s: &Settings) -> Vec<String> {
         Some(_) => {}
     }
     let mut brick = |on: bool, name: &str, flag: &str, env: &str, path: &Option<PathBuf>| {
-        if !on {
+        if !on || t.pending.contains(&name) {
             return;
         }
         match path {
-            None => m.push(format!("{name} (for {flag}): put it beside vdvlt or set {env}")),
+            None => {
+                let how = crate::siblings::would(name).err().map_or(String::new(), |e| format!("; {e}"));
+                m.push(format!("{name} (for {flag}): put it beside vdvlt or set {env}{how}"))
+            }
             Some(p) => {
                 if let Err(why) = starts(p, "--help", None, None, true) {
                     m.push(format!("{name} at {} {why}", p.display()));

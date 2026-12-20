@@ -10,7 +10,7 @@ vdvlt - photos in, point cloud and camera poses out
 USAGE
   vdvlt <folder | list.txt | image...> [output] [conf] [loop_steps] [formats]
   vdvlt --post <output folder> [-f formats]      write exports again from a finished run
-  vdvlt --fetch                                  download the model weights and exit
+  vdvlt --fetch                                  gather all it can need beside it and exit
   vdvlt --check                                  test this card and driver against the CPU
   Drop a folder, a list or a set of photos on the executable to run with your defaults.
 
@@ -23,12 +23,13 @@ OPTIONS
       --sky / --no-sky    key the sky out before reconstruction and strip it after
       --ppisp / --no-ppisp  even out exposure and colour across frames first
                           Neither typed: each runs when its tool (vsky, vppisp) is
-                          found; the colour step is left out for photos shot at
-                          one exposure. Typed --sky / --ppisp need the tool.
+                          found or, on Windows, can be downloaded; the colour step
+                          is left out for photos shot at one exposure. Typed
+                          --sky / --ppisp need the tool.
       --keep-prep         keep the working folder instead of deleting it after a good run
   -d, --default           fill every option not typed from the preset.* keys in vdvlt.cfg
   -y, --yes               do not ask before running, do not wait at the end
-      --plan              show what would run and exit
+      --plan              show what would run, and be downloaded first, and exit
       --backend <name>    auto, cuda or builtin. Both engines are inside vdvlt:
                           cuda for NVIDIA cards (RTX 30 series and later),
                           builtin for any card (Vulkan, DirectX 12, Metal).
@@ -39,8 +40,15 @@ OPTIONS
       --engine <path>     run a separate dvlt engine instead of the ones
                           inside (env VDVLT_ENGINE)
       --weights <path>    weights.dvlt               (env VDVLT_WEIGHTS)
-      --fetch             download the model checkpoint and make weights.dvlt from it
-                          when it is not here yet (468 MB, needs curl)
+      --fetch             make the folder vdvlt is in complete, and exit: weights.dvlt
+                          (made from a 468 MB checkpoint) and the sibling tools are
+                          put there, copied or downloaded, also where this machine
+                          has them elsewhere. The folder then works on a machine
+                          with no network. A run by itself downloads only what it
+                          needs and finds nowhere; a person is asked before the
+                          weights, unless --yes or --fetch is given
+      --no-fetch          download nothing (env V_NO_FETCH=1). V_FETCH_FROM names a
+                          folder or an address that holds the files instead
       --convert <file>    make weights.dvlt from a model.safetensors already on disk
       --fold <N>          past the one-pass limit, let vfold pick this many views (default 64)
       --vram <MiB>        plan for this much video memory instead of asking the card
@@ -79,6 +87,7 @@ pub struct Cli {
     pub plan: bool,
     pub init: bool,
     pub fetch: bool,
+    pub no_fetch: bool,
     /// A checkpoint on disk to make the weights from.
     pub convert: Option<String>,
     pub help: bool,
@@ -165,6 +174,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
             "--plan" => c.plan = true,
             "--init" => c.init = true,
             "--fetch" => c.fetch = true,
+            "--no-fetch" => c.no_fetch = true,
             "--check" => c.check = true,
             "--no-tensor-cores" => c.no_tensor_cores = true,
             "--convert" => c.convert = Some(value(&a)?),
@@ -347,7 +357,7 @@ mod tests {
     fn random_command_lines_never_panic() {
         let pool = [
             "scene", "out", "a.jpg", "B.PNG", "list.txt", "0.3", "12", "0", "1", "1.5", "017", "1e3", ".", "..", "", " ", "-", "--", "---", "-o", "--out", "--out=x", "--out=", "-c", "-k", "-f", "--formats", "glb",
-            "all", "colmap,glb", "glb,", ",", "-d", "-y", "--yes", "--plan", "--init", "--sky", "--no-sky", "--ppisp", "--fold", "--fold=9", "--post", "--vram", "--config", "--engine", "--weights", "-h", "-V", "--backend", "--backend=vulkan", "cuda", "--fetch", "--convert", "--check", "--no-tensor-cores", "engine",
+            "all", "colmap,glb", "glb,", ",", "-d", "-y", "--yes", "--plan", "--init", "--sky", "--no-sky", "--ppisp", "--fold", "--fold=9", "--post", "--vram", "--config", "--engine", "--weights", "-h", "-V", "--backend", "--backend=vulkan", "cuda", "--fetch", "--no-fetch", "--convert", "--check", "--no-tensor-cores", "engine",
             "/?", "--nope", "-x", "=", "--=", "--=x", "-=", "\"", "a\"b", "C:\\x\\", "f\u{ea}te", "\u{65e5}\u{672c}.jpg", "\u{1f600}", "-0.5", "-12", "9999999999999999999999", "0.0000000000000000001",
         ];
         let mut seed = 0x2545_F491_4F6C_DD1Du64;

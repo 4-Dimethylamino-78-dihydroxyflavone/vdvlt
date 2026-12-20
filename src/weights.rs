@@ -7,19 +7,39 @@
 //! as f32. Making one from the other is a plain file transformation.
 
 use crate::json::{self, Json};
+use crate::fetch::{self, Item};
 use crate::{fsx, sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 pub const FILE: &str = "weights.dvlt";
-const CHECKPOINT: &str = "model.safetensors";
-const LICENSE: &str = "LICENSE.txt";
-/// Where the checkpoint is published. VDVLT_FETCH_URL replaces it (a mirror,
-/// or a file:// address).
-const SOURCE: &str = "https://huggingface.co/nvidia/dvlt/resolve/main";
 /// The checkpoint this version knows how to convert.
-const CHECKPOINT_SHA256: &str = "87aac651e77e381eea02c40c14985d196edfb0d4a1c2d4197acb50ef18776eb5";
+const CHECKPOINT: Item = Item {
+    what: "the DVLT model weights",
+    name: "dvlt-model.safetensors",
+    url: "https://huggingface.co/nvidia/dvlt/resolve/c4e33d824c3f997d39bb9cbbde4e2cc4f1dd8846/model.safetensors",
+    bytes: 468_367_852,
+    sha256: "87aac651e77e381eea02c40c14985d196edfb0d4a1c2d4197acb50ef18776eb5",
+    licence: TERMS,
+};
+const LICENSE: Item = Item {
+    what: "the licence they come under",
+    name: "DVLT-LICENSE.txt",
+    url: "https://huggingface.co/nvidia/dvlt/resolve/c4e33d824c3f997d39bb9cbbde4e2cc4f1dd8846/LICENSE.txt",
+    bytes: 4030,
+    sha256: "8fde71081c70cc069956bc84b374fe2fa6a852379572d2d9a82d6493403ebd5b",
+    licence: TERMS,
+};
+/// What every conversion of it comes to, to know a copy by. Not published.
+const MADE: Item = Item {
+    what: "the DVLT model weights",
+    name: FILE,
+    url: "",
+    bytes: 252_925_929,
+    sha256: "ace3f89708689e3bb2d4677d1ef444153bda939957d1f872230d365f29c61ebb",
+    licence: TERMS,
+};
+const TERMS: &str = "NVIDIA's licence: non-commercial, research and evaluation only";
 pub const ABOUT: &str = "468 MB from huggingface.co/nvidia/dvlt, NVIDIA licence: non-commercial, research and evaluation only";
 
 /// Round an f32 to bf16 (its top 16 bits), to nearest, ties to even.
@@ -155,79 +175,102 @@ pub fn convert(src: &Path, dst: &Path) -> Result<usize, String> {
     Ok(spans.len())
 }
 
-fn cache_dir() -> Option<PathBuf> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if cfg!(windows) {
-        var("USERPROFILE").map(|d| d.join(".cache").join("vdvlt"))
-    } else {
-        var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache"))).map(|d| d.join("vdvlt"))
+/// `item` from where VDVLT_FETCH_URL says, if it does: the address of a
+/// mirror, or of a folder (file://), that has the files as NVIDIA names them.
+fn from_mirror(item: Item) -> Item {
+    match std::env::var("VDVLT_FETCH_URL").ok().filter(|v| !v.is_empty()) {
+        // Leaked: an Item is made of constants, and this happens twice a run at most.
+        Some(m) => Item { url: Box::leak(format!("{}/{}", m.trim_end_matches('/'), item.url.rsplit('/').next().unwrap_or_default()).into_boxed_str()), ..item },
+        None => item,
     }
 }
 
-/// Where vdvlt keeps weights of its own: beside itself, else the user's cache.
-pub fn homes(exe_dir: &Path) -> Vec<PathBuf> {
-    std::iter::once(exe_dir.join("model")).chain(cache_dir()).collect()
+/// What to do about weights that are not here while nothing may be downloaded.
+pub fn by_hand() -> String {
+    format!(
+        "the model weights are not here (looked for {FILE} in {}) and downloading is turned off (--no-fetch or V_NO_FETCH). By hand: download {} and run vdvlt --convert <that file>",
+        fetch::list(&fetch::model_homes()),
+        CHECKPOINT.url
+    )
 }
 
-/// The first of `homes` that can be written to.
-fn writable_home(exe_dir: &Path) -> Result<PathBuf, String> {
-    for d in homes(exe_dir) {
-        let probe = d.join(".vdvlt-write-test");
-        if std::fs::create_dir_all(&d).is_ok() && std::fs::write(&probe, b"").is_ok() {
-            let _ = std::fs::remove_file(&probe);
-            return Ok(d);
+/// The same tensors take the same room whatever is in them: a file of another
+/// length was cut short on its way here.
+fn whole(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == MADE.bytes)
+}
+
+/// What --fetch does with the weights: they end up beside the executable when
+/// that folder can be written to, copied from where this machine has them
+/// (`found`, or the user's cache), else made from the checkpoint.
+pub fn gather(found: Option<&Path>) -> Result<PathBuf, String> {
+    let homes = fetch::model_homes();
+    let to = fetch::writable(&homes)?;
+    if whole(&to.join(FILE)) {
+        return Ok(to.join(FILE));
+    }
+    for from in found.and_then(Path::parent).map(Path::to_path_buf).into_iter().chain(homes).filter(|d| *d != to) {
+        if fetch::good(&MADE, &from.join(FILE)) {
+            let homes = [to, from];
+            // The licence goes wherever they go; without it they still work.
+            if let Err(e) = fetch::gather(&from_mirror(LICENSE), &homes) {
+                say!("{} is not beside the weights: {}", LICENSE.name, e.lines().next().unwrap_or_default());
+            }
+            return fetch::gather(&MADE, &homes);
         }
     }
-    Err("no folder to keep the weights in: neither the folder beside vdvlt nor the user cache can be written to; pass --weights instead".into())
-}
-
-fn curl(url: &str, to: &Path, quiet: bool) -> Result<(), String> {
-    let mut c = Command::new("curl");
-    // -C - picks up a download that was cut off; --fail turns a 404 into an error.
-    c.args(["-L", "--fail", "--retry", "3", "-C", "-", "-o"]).arg(to).arg(url).stdin(Stdio::null());
-    if quiet {
-        c.arg("-sS");
-    }
-    match c.status() {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("the download of {url} failed (curl exit code {})", s.code().unwrap_or(-1))),
-        Err(e) => Err(format!("curl could not be started ({e}): it is needed for the download")),
-    }
+    fetch(true)
 }
 
 /// Download the checkpoint and make the weights from it. Returns their path.
-pub fn fetch(exe_dir: &Path) -> Result<PathBuf, String> {
-    let home = writable_home(exe_dir)?;
+/// `asked_for`: by name or with --yes, so nobody is asked again.
+pub fn fetch(asked_for: bool) -> Result<PathBuf, String> {
+    let homes = fetch::model_homes();
+    if !fetch::allowed() {
+        return Err(by_hand());
+    }
+    let home = fetch::writable(&homes)?;
     let dst = home.join(FILE);
-    let source = std::env::var("VDVLT_FETCH_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| SOURCE.to_string());
-    let by_hand = format!("to do it by hand: download {SOURCE}/{CHECKPOINT} and run vdvlt --convert <that file>");
-
-    say!("fetching the model weights ({ABOUT})");
-    say!("into {}", home.display());
-    if !home.join(LICENSE).is_file() {
-        curl(&format!("{source}/{LICENSE}"), &home.join(LICENSE), true).map_err(|e| format!("{e}; {by_hand}"))?;
+    let (checkpoint, licence) = (from_mirror(CHECKPOINT), from_mirror(LICENSE));
+    let kept = home.join(CHECKPOINT.name);
+    let here = kept.is_file();
+    if !here {
+        fetch::consent(&[checkpoint, licence], &home, asked_for)?;
     }
-    let part = home.join(format!("{CHECKPOINT}.part"));
-    curl(&format!("{source}/{CHECKPOINT}"), &part, false).map_err(|e| format!("{e}; run vdvlt --fetch again to resume, or {by_hand}"))?;
-    say!("checking the download");
-    let got = sha256::of_file(&part)?;
-    if got != CHECKPOINT_SHA256 {
-        let _ = std::fs::remove_file(&part);
-        return Err(format!(
-            "the downloaded checkpoint is not the one this version converts (SHA-256 {got}, expected {CHECKPOINT_SHA256}): it was removed. The published model may have changed; look for a newer vdvlt"
-        ));
+    // Two runs at once: one makes the file, the other waits and finds it.
+    // The system lets go of the lock however a run ends.
+    let path = home.join(format!(".{FILE}.lock"));
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if lock.try_lock().is_err() {
+        say!("another run is fetching the weights: waiting for it");
+        lock.lock().map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    say!("converting");
-    let n = convert(&part, &dst)?;
-    let _ = std::fs::remove_file(&part); // 468 MB the engine never reads
-    say!("wrote {} ({n} tensors); the licence is beside it in {LICENSE}", dst.display());
-    Ok(dst)
+    let make = || -> Result<(), String> {
+        if whole(&dst) {
+            return Ok(());
+        }
+        fetch::get(&licence, &home)?;
+        // One that was there already was checked by the run that fetched it, or by nobody.
+        if here && sha256::of_file(&kept)? != CHECKPOINT.sha256 {
+            return Err(format!("{} is not the checkpoint this version converts: remove it and run again", kept.display()));
+        }
+        fetch::get(&checkpoint, &home)?;
+        say!("converting");
+        let n = convert(&kept, &dst)?;
+        let _ = std::fs::remove_file(&kept); // 468 MB the engine never reads
+        say!("wrote {} ({n} tensors); the licence is beside it in {}", dst.display(), LICENSE.name);
+        Ok(())
+    };
+    let made = make();
+    drop(lock);
+    let _ = std::fs::remove_file(&path);
+    made.map(|_| dst)
 }
 
 /// Make the weights from a checkpoint already on disk.
-pub fn convert_local(src: &Path, exe_dir: &Path) -> Result<PathBuf, String> {
-    let dst = writable_home(exe_dir)?.join(FILE);
-    if sha256::of_file(src)? != CHECKPOINT_SHA256 {
+pub fn convert_local(src: &Path) -> Result<PathBuf, String> {
+    let dst = fetch::writable(&fetch::model_homes())?.join(FILE);
+    if sha256::of_file(src)? != CHECKPOINT.sha256 {
         say!("note: {} is not the checkpoint this version was written for; converting anyway", src.display());
     }
     let n = convert(src, &dst)?;
